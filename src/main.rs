@@ -170,6 +170,10 @@ impl eframe::App for MyApp {
                     self.directory = Some(directory);
                     // 現在のディレクトリが変わったので兄弟ディレクトリキャッシュをクリアする。
                     self.sibling_directories.clear();
+                    // ディレクトリ一覧の再取得後、サムネイル生成のフォーカスを現在開いている
+                    // ファイル位置へ再設定する（new_list はフォーカスを先頭にリセットするため、
+                    // 新規 D&D 時にも現在位置中心の生成順に並べ替える）。
+                    self.update_thumbnail_focus();
                     // 兄弟ディレクトリの読み込みを試みる（親ディレクトリが既にあれば即開始）。
                     self.try_load_sibling_directories();
                     // ディレクトリ一覧取得完了後、現在のページの隣接画像をプリフェッチする。
@@ -211,6 +215,9 @@ impl eframe::App for MyApp {
                         if let Some(key) = self.current_cache_key() {
                             self.update_cache_and_prefetch(&key);
                         }
+                        // 選択ファイルの表示が完了したため、一時停止していたサムネイル生成を
+                        // 再開する（サムネイルが未生成のファイルでも表示が最優先される）。
+                        self.thumbnail_worker.resume();
                     }
                 }
                 UiUpdateMsg::DirectoryChanged(directory) => {
@@ -768,6 +775,10 @@ impl MyApp {
         // 隣接ページのプリフェッチを、最初の ImageLoaded 受信時まで遅延させる。
         // load_image_for_display 内の update_cache_and_prefetch も初回時はスキップされる。
         self.pending_initial_display = Some((container_path.clone(), needs_reload));
+        // 選択したファイルの読込・表示をまっさきに行うため、最初の1ページ表示の完了まで
+        // ThumbnailWorker のサムネイル生成も一時停止する（サムネイルが未生成のファイルを
+        // 選んでも表示が遅れないようにする）。
+        self.thumbnail_worker.pause();
         if needs_reload {
             debug!(
                 "Directory has changed to {:?}. Deferring file list load until first page is shown.",
@@ -781,11 +792,7 @@ impl MyApp {
             );
             // 同じディレクトリの場合、サムネイルのフォーカスは即座に設定（軽い処理のため
             // 最初の1ページ表示に影響しない）。load_directory_content は不要。
-            if let Some(dir) = &self.directory {
-                if let Some(idx) = dir.files.iter().position(|p| p == &path) {
-                    self.thumbnail_worker.set_focus(idx);
-                }
-            }
+            self.update_thumbnail_focus();
         }
 
         self.load_image_for_display();
@@ -1030,7 +1037,12 @@ impl MyApp {
             // `image_data` は `Arc<Vec<u8>>`。デコードは `&[u8]` で借用し、フルコピーは発生しない。
             self.decode_and_display(image_data.as_slice());
             // サムネイル生成タスクへは `Arc` をムーブ（参照カウント増加以外のコストなし）。
-            self.try_trigger_thumbnail(file, page_index, image_data);
+            // 最初の1ページ表示待ちの間はサムネイル生成をスキップし、
+            // 選択ファイルの内容表示を最優先する。
+            if self.pending_initial_display.is_none() {
+                // サムネイル生成タスクへは `Arc` をムーブ（参照カウント増加以外のコストなし）。
+                self.try_trigger_thumbnail(file, page_index, image_data);
+            }
         } else {
             debug!("Cache miss for {:?}. Loading from source.", key);
             self.load_from_source_and_display(file, page_index, key.clone());
@@ -1049,6 +1061,10 @@ impl MyApp {
     /// `image_data` は `Arc<Vec<u8>>` を受け取り、spawn タスクへそのままムーブする。
     /// `&[u8]` ではなく `Arc` で受け渡すことで、UI スレッドでのフルコピーを回避する
     /// （spawn タスクは `'static` な所有権データを必要とするため）。
+    ///
+    /// 画像デコード + 縮小 + WebP エンコードは CPU 重処理のため、`spawn_blocking` で
+    /// 実行し、ランタイムワーカースレッド（非同期タスクの駆動に使用）を占有しない
+    /// ようにする。これにより表示・ナビゲーションに関わる非同期タスクの遅延を防ぐ。
     fn try_trigger_thumbnail(&self, file: ComicFile, page_index: usize, image_data: Arc<Vec<u8>>) {
         // ZIPの場合は最初のページのみ、画像の場合はその画像のみ
         let should_generate = match &file.file_type {
@@ -1059,11 +1075,35 @@ impl MyApp {
 
         if should_generate {
             let path = file.path.clone();
-            spawn_tracked(&self.tokio_rt, async move {
+            let handle = self.tokio_rt.spawn_blocking(move || {
                 // ensure_thumbnail が Vec<u8> を取る現仕様のため、ワーカースレッド側で Vec 化する
                 // （UI スレッドではないため、ここでのフルコピーは許容される）。
                 thumbnail::ThumbnailManager::ensure_thumbnail(path, image_data.as_slice().to_vec());
             });
+            // panic 監視は spawn_tracked と同様に watch タスクで行う。
+            self.tokio_rt.spawn(async move {
+                if let Err(join_err) = handle.await {
+                    tracing::error!("サムネイル生成タスクがパニックしました: {join_err}");
+                }
+            });
+        }
+    }
+
+    /// 現在開いているファイルの位置にサムネイル生成のフォーカスを設定します。
+    ///
+    /// [`thumbnail::ThumbnailWorker::new_list`] はフォーカスをリスト先頭（0）にリセットする
+    /// ため、ディレクトリ一覧の再取得完了後（[`UiUpdateMsg::DirectoryLoaded`] 受信時）にも
+    /// 呼び出すことで、サムネイル生成順をユーザーの現在位置中心に保つ。
+    /// 現在位置周辺から生成することで、ナビゲーション先のファイル読込と遠いファイルの
+    /// サムネイル生成が競合しにくくなる。
+    fn update_thumbnail_focus(&self) {
+        if let Some(file) = &self.content_file {
+            if let Some(dir) = &self.directory {
+                if let Some(idx) = dir.files.iter().position(|p| p == &file.path) {
+                    debug!("Setting thumbnail focus to index {} ({:?})", idx, file.path);
+                    self.thumbnail_worker.set_focus(idx);
+                }
+            }
         }
     }
 
@@ -1072,6 +1112,11 @@ impl MyApp {
         let comic_loader = self.comic_loader.clone();
         let tx = self.update_tx.clone();
         let image_cache = self.image_cache.clone();
+        // 最初の1ページ表示待ち（D&D/ファイル選択直後）かどうか。
+        // 待ちの間はサムネイル生成をスキップし、選択ファイルの表示を最優先する
+        // （サムネイルは ThumbnailWorker が new_list 処理で後から生成するため、
+        // 結果的に二重生成の回避にもなる）。
+        let defer_thumbnail = self.pending_initial_display.is_some();
 
         spawn_tracked(&self.tokio_rt, async move {
             // 処理時間計測の開始。読込内容（ファイルパス・ページ・エントリ名）をログ出力する。
@@ -1138,17 +1183,22 @@ impl MyApp {
                         debug!("デコード完了: 所要時間 {:?}", decode_start.elapsed());
                         let _ = tx.try_send(UiUpdateMsg::ImageLoaded(color_image));
 
-                        // サムネイル生成をこのタスク内からでも別タスクとしてキック
-                        let should_generate = match &file.file_type {
-                            FileType::Image(_) => true,
-                            FileType::Zip(_) => page_index == 0,
-                            _ => false,
-                        };
+                        // サムネイル生成をこのタスク内からでも別タスクとしてキック。
+                        // ただし最初の1ページ表示待ちの間（defer_thumbnail = true）は
+                        // スキップし、選択ファイルの内容表示を最優先する。
+                        let should_generate = !defer_thumbnail
+                            && match &file.file_type {
+                                FileType::Image(_) => true,
+                                FileType::Zip(_) => page_index == 0,
+                                _ => false,
+                            };
                         if should_generate {
                             let path = file.path.clone();
                             // Arc の clone（参照カウントのみ）で共有し、ワーカー側で Vec 化する。
                             let data_for_thumb = data.clone();
-                            let handle = tokio::spawn(async move {
+                            // 画像デコード + 縮小 + WebP エンコードは CPU 重処理のため、
+                            // ランタイムワーカーを占有しないよう spawn_blocking で実行する。
+                            let handle = tokio::task::spawn_blocking(move || {
                                 thumbnail::ThumbnailManager::ensure_thumbnail(
                                     path,
                                     data_for_thumb.as_slice().to_vec(),

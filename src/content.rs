@@ -451,7 +451,16 @@ impl ComicLoader {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if path.is_dir() || FileExtension::from_str(&ext).is_some() {
+            // ディレクトリ判定は entry.file_type()（dirent 由来・追加 syscall なし）を使用する。
+            // path.is_dir() はエントリごとに stat が発生するため、大規模ディレクトリでの
+            // 一覧取得（= ナビゲーション可能になるまでの時間）が遅くなる。
+            // 取得に失敗した場合のみ path.is_dir() にフォールバックする。
+            let is_dir = entry
+                .file_type()
+                .await
+                .map(|ft| ft.is_dir())
+                .unwrap_or_else(|_| path.is_dir());
+            if is_dir || FileExtension::from_str(&ext).is_some() {
                 if *sort_type != SortType::FileName {
                     handles.push(tokio::spawn(async move {
                         tokio::fs::metadata(&path).await.ok().map(|m| (path, m))
@@ -834,6 +843,61 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// テスト用の一時ディレクトリを作成するヘルパ（tempfile クレートを避け、
+    /// 一意なディレクトリ名で作成する）。
+    fn create_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rimze_test_{}_{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// [`ComicLoader::list_directory_paths`] が、エントリの `file_type()` 判定で
+    /// サブディレクトリとサポート対象ファイル（画像・ZIP）を正しく列挙し、
+    /// 未対応拡張子のファイルを除外することを確認する回帰テスト。
+    #[tokio::test]
+    async fn test_list_directory_paths_includes_directories_and_supported_files() {
+        let dir = create_test_dir("list");
+        std::fs::create_dir(dir.join("subdir")).unwrap();
+        std::fs::write(dir.join("image.png"), b"dummy").unwrap();
+        std::fs::write(dir.join("archive.zip"), b"dummy").unwrap();
+        std::fs::write(dir.join("unsupported.txt"), b"dummy").unwrap();
+
+        let loader = ComicLoader::new();
+        let paths = loader
+            .list_directory_paths(&dir, &SortType::FileName, &SortOrder::Ascending)
+            .await
+            .unwrap();
+
+        assert!(
+            paths.contains(&dir.join("subdir")),
+            "サブディレクトリが列挙されるはず"
+        );
+        assert!(
+            paths.contains(&dir.join("image.png")),
+            "画像ファイルが列挙されるはず"
+        );
+        assert!(
+            paths.contains(&dir.join("archive.zip")),
+            "ZIP ファイルが列挙されるはず"
+        );
+        assert!(
+            !paths.iter().any(|p| {
+                p.file_name()
+                    .is_some_and(|n| n == std::ffi::OsStr::new("unsupported.txt"))
+            }),
+            "未対応拡張子のファイルは除外されるはず"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// テスト用に連番の `CacheKey::File` を作成するヘルパ。
     fn key(n: u32) -> CacheKey {

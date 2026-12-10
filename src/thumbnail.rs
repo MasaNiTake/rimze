@@ -10,6 +10,13 @@ use tracing::{debug, error};
 pub enum ThumbnailRequest {
     NewList(Vec<PathBuf>),
     SetFocus(usize),
+    /// サムネイル生成を一時停止する。
+    ///
+    /// ユーザーが意図的に選択したファイルの内容表示を最優先するため、
+    /// 最初の1ページ表示が完了するまでの間、生成を止める。
+    Pause,
+    /// 一時停止中のサムネイル生成を再開する。
+    Resume,
     Stop,
 }
 
@@ -25,9 +32,12 @@ impl ThumbnailWorker {
             let mut all_paths: Vec<PathBuf> = Vec::new();
             let mut focus_idx: usize;
             let mut pending_indices: Vec<usize> = Vec::new();
+            // ユーザーが選択したファイルの最初の1ページ表示が完了するまで
+            // 生成を止めておくための一時停止フラグ（Pause/Resume で制御）。
+            let mut paused = false;
 
             loop {
-                let has_pending = !pending_indices.is_empty();
+                let has_pending = !pending_indices.is_empty() && !paused;
                 tokio::select! {
                     msg = rx.recv() => {
                         match msg {
@@ -41,6 +51,18 @@ impl ThumbnailWorker {
                             Some(ThumbnailRequest::SetFocus(idx)) => {
                                 focus_idx = idx;
                                 Self::resort_pending(&mut pending_indices, focus_idx);
+                            }
+                            Some(ThumbnailRequest::Pause) => {
+                                if !paused {
+                                    debug!("Thumbnail worker paused.");
+                                }
+                                paused = true;
+                            }
+                            Some(ThumbnailRequest::Resume) => {
+                                if paused {
+                                    debug!("Thumbnail worker resumed.");
+                                }
+                                paused = false;
                             }
                             Some(ThumbnailRequest::Stop) | None => break,
                         }
@@ -75,6 +97,22 @@ impl ThumbnailWorker {
 
     pub fn set_focus(&self, idx: usize) {
         let _ = self.tx.send(ThumbnailRequest::SetFocus(idx));
+    }
+
+    /// サムネイル生成を一時停止します。
+    ///
+    /// ユーザーが意図的にファイルを選択した際（D&D・ダイアログ・リストクリック・
+    /// 矢印キー移動）、そのファイルの内容表示を最優先するために呼び出す。
+    /// [`resume`](Self::resume) が呼ばれるまで、サムネイル生成は実行されない。
+    pub fn pause(&self) {
+        let _ = self.tx.send(ThumbnailRequest::Pause);
+    }
+
+    /// 一時停止中のサムネイル生成を再開します。
+    ///
+    /// 選択ファイルの最初の1ページ表示が完了したタイミングで呼び出す。
+    pub fn resume(&self) {
+        let _ = self.tx.send(ThumbnailRequest::Resume);
     }
 
     pub fn stop(&self) {
