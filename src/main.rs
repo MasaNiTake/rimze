@@ -215,6 +215,9 @@ impl eframe::App for MyApp {
                         if let Some(key) = self.current_cache_key() {
                             self.update_cache_and_prefetch(&key);
                         }
+                        // 選択ファイルの表示が完了したため、一時停止していたサムネイル生成を
+                        // 再開する（サムネイルが未生成のファイルでも表示が最優先される）。
+                        self.thumbnail_worker.resume();
                     }
                 }
                 UiUpdateMsg::DirectoryChanged(directory) => {
@@ -772,6 +775,10 @@ impl MyApp {
         // 隣接ページのプリフェッチを、最初の ImageLoaded 受信時まで遅延させる。
         // load_image_for_display 内の update_cache_and_prefetch も初回時はスキップされる。
         self.pending_initial_display = Some((container_path.clone(), needs_reload));
+        // 選択したファイルの読込・表示をまっさきに行うため、最初の1ページ表示の完了まで
+        // ThumbnailWorker のサムネイル生成も一時停止する（サムネイルが未生成のファイルを
+        // 選んでも表示が遅れないようにする）。
+        self.thumbnail_worker.pause();
         if needs_reload {
             debug!(
                 "Directory has changed to {:?}. Deferring file list load until first page is shown.",
