@@ -251,6 +251,37 @@ impl ComicFile {
     }
 }
 
+/// バックグラウンド重タスク（エントリ取得・プリフェッチ）の中断判定ガード。
+///
+/// ユーザーが新しいファイルを選択するたびに、呼び出し元（`MyApp`）側で世代カウンタが
+/// 増加します。タスクは投入前・実行前に [`is_cancelled`](Self::is_cancelled) を確認し、
+/// 自身の起動時世代が現在の世代と異なれば自ら中断します。これにより、選択ファイルの
+/// 読込・表示がバックグラウンドタスク（spawn_blocking プールやディスク I/O の競合）に
+/// 遅らされないようにします。
+#[derive(Clone)]
+pub struct TaskGuard {
+    /// 現在の世代を共有するカウンタ。
+    counter: Arc<std::sync::atomic::AtomicU64>,
+    /// ガード作成時点（タスク投入時点）の世代。
+    expected: u64,
+}
+
+impl TaskGuard {
+    /// 世代カウンタと期待世代からガードを作成します。
+    ///
+    /// # 引数
+    /// - `counter`: 共有世代カウンタ（新しいファイル選択のたびにインクリメントされる）。
+    /// - `expected`: ガード作成時点の世代。
+    pub fn new(counter: Arc<std::sync::atomic::AtomicU64>, expected: u64) -> Self {
+        Self { counter, expected }
+    }
+
+    /// タスク投入後に新しいファイルが選択された（世代が更新された）場合に `true` を返します。
+    pub fn is_cancelled(&self) -> bool {
+        self.counter.load(std::sync::atomic::Ordering::Acquire) != self.expected
+    }
+}
+
 /// 漫画ファイルを非同期で読み込み、デコードする役割を担う構造体です。
 ///
 /// ファイルシステムやZIPアーカイブからのデータロードを処理します。
@@ -524,20 +555,41 @@ impl ComicLoader {
     /// 各要素は対応するファイルの ZIP エントリ名リスト（自然順ソート済み）です。
     /// これによりプリフェッチ時に別 ZIP のエントリ名を正しく解決できます。
     ///
+    /// 同時実行数は `semaphore` で制限します（全 ZIP を一括で spawn_blocking すると
+    /// blocking プールとディスク I/O が飽和し、ユーザーが選択したファイルの読込が
+    /// 遅延するため）。また、ユーザーが新しいファイルを選択した（世代が更新された）
+    /// 場合は [`guard`](TaskGuard) の判定で残りの投入を打ち切り、呼び出し側は結果を
+    /// 反映しない（打ち切り時は `paths` と長さが一致しないため）。
+    ///
     /// # 引数
     /// - `paths`: エントリ名を取得するファイルパスのリスト。
+    /// - `guard`: 中断判定ガード（新しいファイル選択で打ち切る）。
+    /// - `semaphore`: 同時実行数を制限する共有セマフォ。
     ///
     /// # 戻り値
     /// `Result<Vec<Vec<String>>, Box<dyn std::error::Error + Send + Sync>>`:
     /// 各ファイルのエントリ名リスト、またはエラーが発生した場合はエラーオブジェクト。
+    /// 打ち切った場合は投入済みの分のみ返す（長さが `paths` と一致しないことがある）。
     pub async fn get_file_entries(
         &self,
         paths: Vec<PathBuf>,
+        guard: TaskGuard,
+        semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
         let mut handles = Vec::with_capacity(paths.len());
         for path in paths {
+            // 新しいファイルが選択されたら残りの投入を打ち切る。
+            if guard.is_cancelled() {
+                break;
+            }
+            // 同時実行数を制限して、選択ファイル読込用の blocking スレッドを確保する。
+            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                break;
+            };
             handles.push(tokio::task::spawn_blocking(
                 move || -> Result<Vec<String>, std::io::Error> {
+                    // ブロッキング処理の実行中は permit を保持し、終了時に解放する。
+                    let _permit = permit;
                     let is_zip = path
                         .extension()
                         .is_some_and(|ext| ext.to_string_lossy().to_lowercase() == "zip");
@@ -897,6 +949,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`TaskGuard`] が世代更新（新しいファイル選択）を検出できることを確認するテスト。
+    #[test]
+    fn test_task_guard_cancelled_on_generation_change() {
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let guard = TaskGuard::new(counter.clone(), 0);
+        assert!(!guard.is_cancelled(), "同一世代では取り消されない");
+
+        // 世代が進む（新しいファイルが選択された）と古いガードは取り消される。
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(guard.is_cancelled(), "世代更新後は取り消される");
+
+        // 新しい世代で作ったガードは取り消されない。
+        let new_guard = TaskGuard::new(counter.clone(), 1);
+        assert!(!new_guard.is_cancelled());
     }
 
     /// テスト用に連番の `CacheKey::File` を作成するヘルパ。

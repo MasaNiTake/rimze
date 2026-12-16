@@ -80,7 +80,25 @@ struct MyApp {
     /// 隣接ページのプリフェッチを遅延起動する（最初の1ページの表示を最優先するため）。
     /// `(container_path, needs_reload)` を保持する。
     pending_initial_display: Option<(PathBuf, bool)>,
+    /// バックグラウンド重タスク（エントリ取得・プリフェッチ）の世代カウンタ。
+    ///
+    /// ユーザーが新しいファイルを選択するたびにインクリメントする。
+    /// 投入済みのバックグラウンドタスクは [`content::TaskGuard`] で自らの世代を
+    /// 検査し、古い世代なら中断する（選択ファイルの読込・表示を最優先するため）。
+    background_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// エントリ取得（`get_file_entries`）のグローバル同時実行数上限を制御するセマフォ。
+    ///
+    /// 全 ZIP を一括で spawn_blocking すると blocking プールとディスク I/O が飽和し、
+    /// 選択ファイルの読込が遅延するため、並列度を制限して読込用スレッドを確保する。
+    file_entries_semaphore: Arc<tokio::sync::Semaphore>,
+    /// プリフェッチ読込のグローバル同時実行数上限を制御するセマフォ。
+    prefetch_semaphore: Arc<tokio::sync::Semaphore>,
 }
+
+/// エントリ取得（`get_file_entries`）のグローバル同時実行数上限。
+const FILE_ENTRIES_CONCURRENCY: usize = 4;
+/// プリフェッチ読込のグローバル同時実行数上限。
+const PREFETCH_CONCURRENCY: usize = 4;
 
 // UI構築のために必要なアプリケーション状態をまとめた構造体
 pub struct ComicViewerAppState<'a> {
@@ -458,6 +476,9 @@ impl MyApp {
             last_cache_log: std::time::Instant::now(),
             pending_initial_display: None,
             sibling_directories: HashMap::new(),
+            background_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            file_entries_semaphore: Arc::new(tokio::sync::Semaphore::new(FILE_ENTRIES_CONCURRENCY)),
+            prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(PREFETCH_CONCURRENCY)),
         }
     }
 
@@ -779,6 +800,11 @@ impl MyApp {
         // ThumbnailWorker のサムネイル生成も一時停止する（サムネイルが未生成のファイルを
         // 選んでも表示が遅れないようにする）。
         self.thumbnail_worker.pause();
+        // さらに、投入済みのバックグラウンド重タスク（エントリ取得・プリフェッチ）の
+        // 世代を上げて中断させる。これらは spawn_blocking プールとディスク I/O を占有し、
+        // 選択ファイルの読込を遅らせるため、pause だけでは不十分。
+        self.background_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if needs_reload {
             debug!(
                 "Directory has changed to {:?}. Deferring file list load until first page is shown.",
@@ -807,6 +833,16 @@ impl MyApp {
 
         let thumbnail_worker = self.thumbnail_worker.clone();
         let path_clone_outer = path.clone();
+
+        // エントリ取得の中断判定ガードと同時実行制限セマフォ。
+        // ユーザーが新しいファイルを選択したら残りの投入を打ち切り、
+        // 打ち切り後の結果（長さが paths と一致しない）も反映しない。
+        let file_entries_guard = content::TaskGuard::new(
+            self.background_generation.clone(),
+            self.background_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let file_entries_semaphore = self.file_entries_semaphore.clone();
 
         spawn_tracked(&self.tokio_rt, async move {
             match comic_loader
@@ -841,12 +877,23 @@ impl MyApp {
                     // 完了後に FileEntriesUpdated を送信する。
                     // 親ディレクトリも含めて取得する（兄弟ディレクトリプリフェッチで
                     // 親ディレクトリ内の ZIP エントリ名を解決するために必要）。
-                    match comic_loader.get_file_entries(paths).await {
+                    match comic_loader
+                        .get_file_entries(
+                            paths,
+                            file_entries_guard.clone(),
+                            file_entries_semaphore.clone(),
+                        )
+                        .await
+                    {
                         Ok(file_entries) => {
-                            let _ = tx.try_send(UiUpdateMsg::FileEntriesUpdated(
-                                path_clone_outer,
-                                Arc::new(file_entries),
-                            ));
+                            // 新しいファイル選択で打ち切った後は長さが一致しないため
+                            // 結果を反映しない（次回のロードで再取得される）。
+                            if !file_entries_guard.is_cancelled() {
+                                let _ = tx.try_send(UiUpdateMsg::FileEntriesUpdated(
+                                    path_clone_outer,
+                                    Arc::new(file_entries),
+                                ));
+                            }
                         }
                         Err(e) => {
                             warn!("file_entries 取得エラー: {e}");
@@ -902,6 +949,15 @@ impl MyApp {
             let sort_type = self.sort_files.clone();
             let sort_order = self.sort_order.clone();
 
+            // エントリ取得の中断判定ガードと同時実行制限セマフォ
+            // （load_directory_content と同様の制御を兄弟ディレクトリにも適用）。
+            let file_entries_guard = content::TaskGuard::new(
+                self.background_generation.clone(),
+                self.background_generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            let file_entries_semaphore = self.file_entries_semaphore.clone();
+
             spawn_tracked(&self.tokio_rt, async move {
                 // ディレクトリかどうか確認
                 let metadata = match tokio::fs::metadata(&path).await {
@@ -928,12 +984,23 @@ impl MyApp {
                         let _ = tx.try_send(UiUpdateMsg::SiblingDirectoryLoaded(dir));
 
                         // 各 ZIP のエントリ名リストをバックグラウンド取得
-                        match comic_loader.get_file_entries(paths).await {
+                        match comic_loader
+                            .get_file_entries(
+                                paths,
+                                file_entries_guard.clone(),
+                                file_entries_semaphore.clone(),
+                            )
+                            .await
+                        {
                             Ok(file_entries) => {
-                                let _ = tx.try_send(UiUpdateMsg::FileEntriesUpdated(
-                                    path,
-                                    Arc::new(file_entries),
-                                ));
+                                // 新しいファイル選択で打ち切った後は長さが一致しないため
+                                // 結果を反映しない（次回のロードで再取得される）。
+                                if !file_entries_guard.is_cancelled() {
+                                    let _ = tx.try_send(UiUpdateMsg::FileEntriesUpdated(
+                                        path,
+                                        Arc::new(file_entries),
+                                    ));
+                                }
                             }
                             Err(e) => {
                                 warn!("sibling file_entries 取得エラー: {e}");
@@ -1398,7 +1465,24 @@ impl MyApp {
 
                 let comic_loader = self.comic_loader.clone();
                 let image_cache = self.image_cache.clone();
+                // プリフェッチの中断判定ガードと同時実行制限セマフォ。
+                // セマフォ取得を待っている間に新しいファイルが選択された場合は
+                // 実行を開始せず中断する（選択ファイルの読込をまっさかに行うため）。
+                let guard = content::TaskGuard::new(
+                    self.background_generation.clone(),
+                    self.background_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+                let semaphore = self.prefetch_semaphore.clone();
                 spawn_tracked(&self.tokio_rt, async move {
+                    // 同時実行数を制限して、選択ファイル読込用の blocking スレッドを確保する。
+                    let Ok(_permit) = semaphore.acquire_owned().await else {
+                        return;
+                    };
+                    // 待機後・実行前に世代チェック（新しいファイル選択なら中断）。
+                    if guard.is_cancelled() {
+                        return;
+                    }
                     let data_result = match &key {
                         CacheKey::File(path) => {
                             debug!("プリフェッチ読込開始（単独画像）: {:?}", path);
