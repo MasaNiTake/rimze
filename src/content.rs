@@ -251,6 +251,37 @@ impl ComicFile {
     }
 }
 
+/// バックグラウンド重タスク（エントリ取得・プリフェッチ）の中断判定ガード。
+///
+/// ユーザーが新しいファイルを選択するたびに、呼び出し元（`MyApp`）側で世代カウンタが
+/// 増加します。タスクは投入前・実行前に [`is_cancelled`](Self::is_cancelled) を確認し、
+/// 自身の起動時世代が現在の世代と異なれば自ら中断します。これにより、選択ファイルの
+/// 読込・表示がバックグラウンドタスク（spawn_blocking プールやディスク I/O の競合）に
+/// 遅らされないようにします。
+#[derive(Clone)]
+pub struct TaskGuard {
+    /// 現在の世代を共有するカウンタ。
+    counter: Arc<std::sync::atomic::AtomicU64>,
+    /// ガード作成時点（タスク投入時点）の世代。
+    expected: u64,
+}
+
+impl TaskGuard {
+    /// 世代カウンタと期待世代からガードを作成します。
+    ///
+    /// # 引数
+    /// - `counter`: 共有世代カウンタ（新しいファイル選択のたびにインクリメントされる）。
+    /// - `expected`: ガード作成時点の世代。
+    pub fn new(counter: Arc<std::sync::atomic::AtomicU64>, expected: u64) -> Self {
+        Self { counter, expected }
+    }
+
+    /// タスク投入後に新しいファイルが選択された（世代が更新された）場合に `true` を返します。
+    pub fn is_cancelled(&self) -> bool {
+        self.counter.load(std::sync::atomic::Ordering::Acquire) != self.expected
+    }
+}
+
 /// 漫画ファイルを非同期で読み込み、デコードする役割を担う構造体です。
 ///
 /// ファイルシステムやZIPアーカイブからのデータロードを処理します。
@@ -451,7 +482,16 @@ impl ComicLoader {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            if path.is_dir() || FileExtension::from_str(&ext).is_some() {
+            // ディレクトリ判定は entry.file_type()（dirent 由来・追加 syscall なし）を使用する。
+            // path.is_dir() はエントリごとに stat が発生するため、大規模ディレクトリでの
+            // 一覧取得（= ナビゲーション可能になるまでの時間）が遅くなる。
+            // 取得に失敗した場合のみ path.is_dir() にフォールバックする。
+            let is_dir = entry
+                .file_type()
+                .await
+                .map(|ft| ft.is_dir())
+                .unwrap_or_else(|_| path.is_dir());
+            if is_dir || FileExtension::from_str(&ext).is_some() {
                 if *sort_type != SortType::FileName {
                     handles.push(tokio::spawn(async move {
                         tokio::fs::metadata(&path).await.ok().map(|m| (path, m))
@@ -515,20 +555,41 @@ impl ComicLoader {
     /// 各要素は対応するファイルの ZIP エントリ名リスト（自然順ソート済み）です。
     /// これによりプリフェッチ時に別 ZIP のエントリ名を正しく解決できます。
     ///
+    /// 同時実行数は `semaphore` で制限します（全 ZIP を一括で spawn_blocking すると
+    /// blocking プールとディスク I/O が飽和し、ユーザーが選択したファイルの読込が
+    /// 遅延するため）。また、ユーザーが新しいファイルを選択した（世代が更新された）
+    /// 場合は [`guard`](TaskGuard) の判定で残りの投入を打ち切り、呼び出し側は結果を
+    /// 反映しない（打ち切り時は `paths` と長さが一致しないため）。
+    ///
     /// # 引数
     /// - `paths`: エントリ名を取得するファイルパスのリスト。
+    /// - `guard`: 中断判定ガード（新しいファイル選択で打ち切る）。
+    /// - `semaphore`: 同時実行数を制限する共有セマフォ。
     ///
     /// # 戻り値
     /// `Result<Vec<Vec<String>>, Box<dyn std::error::Error + Send + Sync>>`:
     /// 各ファイルのエントリ名リスト、またはエラーが発生した場合はエラーオブジェクト。
+    /// 打ち切った場合は投入済みの分のみ返す（長さが `paths` と一致しないことがある）。
     pub async fn get_file_entries(
         &self,
         paths: Vec<PathBuf>,
+        guard: TaskGuard,
+        semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
         let mut handles = Vec::with_capacity(paths.len());
         for path in paths {
+            // 新しいファイルが選択されたら残りの投入を打ち切る。
+            if guard.is_cancelled() {
+                break;
+            }
+            // 同時実行数を制限して、選択ファイル読込用の blocking スレッドを確保する。
+            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                break;
+            };
             handles.push(tokio::task::spawn_blocking(
                 move || -> Result<Vec<String>, std::io::Error> {
+                    // ブロッキング処理の実行中は permit を保持し、終了時に解放する。
+                    let _permit = permit;
                     let is_zip = path
                         .extension()
                         .is_some_and(|ext| ext.to_string_lossy().to_lowercase() == "zip");
@@ -832,116 +893,4 @@ impl ImageCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// テスト用に連番の `CacheKey::File` を作成するヘルパ。
-    fn key(n: u32) -> CacheKey {
-        CacheKey::File(std::path::PathBuf::from(format!("/tmp/{}.png", n)))
-    }
-
-    /// 指定バイト数のダミーデータを `Arc<Vec<u8>>` で作成するヘルパ。
-    fn data(size: usize) -> Arc<Vec<u8>> {
-        Arc::new(vec![0u8; size])
-    }
-
-    #[test]
-    fn test_lru_eviction_on_insert() {
-        // 上限 100 バイト。各エントリ 30 バイト。
-        // 3 エントリ（計 90）までは入る。4 つ目で最古が evict される。
-        let mut cache = ImageCache::new(100);
-        cache.insert(key(1), data(30));
-        cache.insert(key(2), data(30));
-        cache.insert(key(3), data(30));
-        assert_eq!(cache.current_memory_usage(), 90);
-
-        // さらに挿入。最古の key(1) が evict され、全体は 90 バイトを維持するはず。
-        cache.insert(key(4), data(30));
-        assert_eq!(cache.current_memory_usage(), 90);
-        assert!(
-            cache.get(&key(1)).is_none(),
-            "key(1) は LRU 古い順に evict 済み"
-        );
-        assert!(cache.get(&key(2)).is_some());
-        assert!(cache.get(&key(3)).is_some());
-        assert!(cache.get(&key(4)).is_some());
-    }
-
-    #[test]
-    fn test_get_updates_lru_order() {
-        // 上限 90 バイト。3 エントリ × 30 バイトでぴったり。
-        let mut cache = ImageCache::new(90);
-        cache.insert(key(1), data(30));
-        cache.insert(key(2), data(30));
-        cache.insert(key(3), data(30));
-
-        // key(1) をアクセスして MRU 化する（LRU 順序が更新されることの検証）。
-        let _ = cache.get(&key(1));
-
-        // 新規挿入で evict が走る。最古は key(2) のはず（key(1) はアクセス済みで MRU 側）。
-        cache.insert(key(4), data(30));
-        assert!(
-            cache.get(&key(2)).is_none(),
-            "key(2) が LRU 古い順に evict されるはず"
-        );
-        assert!(
-            cache.get(&key(1)).is_some(),
-            "key(1) は get 済みのため残るはず"
-        );
-        assert!(cache.get(&key(4)).is_some());
-    }
-
-    #[test]
-    fn test_set_max_memory_usage_evicts() {
-        let mut cache = ImageCache::new(120);
-        cache.insert(key(1), data(30));
-        cache.insert(key(2), data(30));
-        cache.insert(key(3), data(30));
-        assert_eq!(cache.current_memory_usage(), 90);
-
-        // 上限を 50 に下げる。超過分（90 > 50）を LRU 古い順に即時 evict。
-        // 30 バイト×1つ evict -> 60（まだ > 50）。もう1つ evict -> 30（<= 50）。
-        cache.set_max_memory_usage(50);
-        assert!(
-            cache.current_memory_usage() <= 50,
-            "上限下げ後に即時 evict され、使用量は新しい上限以下になるはず"
-        );
-        // key(1), key(2) が evict され、最も新しい key(3) が残るはず。
-        assert!(cache.get(&key(1)).is_none());
-        assert!(cache.get(&key(2)).is_none());
-        assert!(cache.get(&key(3)).is_some());
-    }
-
-    #[test]
-    fn test_compute_prefetch_keys() {
-        let mut cache = ImageCache::new(1000);
-        // テスト用に小さいウィンドウサイズを明示的に設定（実運用は 1000/1000）。
-        cache.window_size_prev = 5;
-        cache.window_size_next = 10;
-        let all_keys: Vec<CacheKey> = (0..20).map(key).collect();
-        let center = key(10);
-
-        // ウィンドウ内のいくつかのキーを事前にキャッシュに投入（center 含む）。
-        cache.insert(key(8), data(10));
-        cache.insert(key(9), data(10));
-        cache.insert(key(10), data(10)); // center 自体
-
-        let prefetch = cache.compute_prefetch_keys(&center, &all_keys);
-
-        // ウィンドウ範囲: start = 10 - 5 = 5, end = min(10 + 10, 19) = 19（添字 5..=19）。
-        // 既存キャッシュ（key(8), key(9), key(10)）は除外される。
-        assert!(!prefetch.contains(&key(8)), "既存キーは除外される");
-        assert!(!prefetch.contains(&key(9)), "既存キーは除外される");
-        assert!(
-            !prefetch.contains(&key(10)),
-            "center 自体も既存なので除外される"
-        );
-
-        // 範囲外（例: key(2)）は含まれない。
-        assert!(!prefetch.contains(&key(2)), "ウィンドウ範囲外は含まれない");
-
-        // 範囲内で未キャッシュのキーは含まれる。
-        assert!(prefetch.contains(&key(5)), "範囲内・未キャッシュは含まれる");
-        assert!(prefetch.contains(&key(19)), "範囲の右端も含まれる");
-    }
-}
+mod tests;

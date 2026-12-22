@@ -1,6 +1,6 @@
+use crate::app::ComicViewerAppState;
 use crate::content::{FileType, SortOrder, SortType};
 use crate::thumbnail::ThumbnailManager;
-use crate::ComicViewerAppState;
 use eframe::egui::{self};
 use std::path::PathBuf;
 
