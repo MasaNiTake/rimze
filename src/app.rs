@@ -12,17 +12,19 @@ mod commands;
 mod display;
 mod loader;
 mod messages;
+pub(crate) mod metadata;
 mod navigation;
 mod prefetch;
 
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::{path::PathBuf, sync::Arc};
 use tokio::runtime;
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::content;
+
 use crate::settings;
 use crate::thumbnail;
 use crate::view;
@@ -81,12 +83,38 @@ pub(crate) struct MyApp {
     file_entries_semaphore: Arc<tokio::sync::Semaphore>,
     /// プリフェッチ読込のグローバル同時実行数上限を制御するセマフォ。
     prefetch_semaphore: Arc<tokio::sync::Semaphore>,
+    /// メタデータ抽出器(Lua ルールチェーン)。
+    metadata_extractor: Arc<crate::metadata::extractor::MetadataExtractor>,
+    /// メタデータの永続ストア。開けなかった場合は `None`(永続化のみ省略し機能は継続)。
+    metadata_store: Option<Arc<crate::metadata::store::MetadataStore>>,
+    /// メモリ上のメタデータインデックス(UI スレッドからの参照用)。
+    metadata_index: crate::metadata::store::StoreIndex,
+    /// メタデータ抽出のグローバル同時実行数上限を制御するセマフォ。
+    metadata_semaphore: Arc<tokio::sync::Semaphore>,
+    /// タグクエリの選択モード(GUI)。
+    query_mode: crate::metadata::query::QueryMode,
+    /// GUI で選択中のタグキー(選択順)。
+    selected_tags: Vec<String>,
+    /// SQL ライク記述の入力テキスト(GUI 操作時に自動同期される)。
+    query_text: String,
+    /// SQL ライク記述のパースエラー(直前の適用試行)。
+    query_error: Option<String>,
+    /// 適用中のクエリ式(未設定なら全件表示)。
+    query_expr: Option<crate::metadata::query::QueryExpr>,
+    /// クエリの評価結果(表示対象パス集合)。クエリ・メタデータ変更時に再計算する。
+    query_result: HashSet<PathBuf>,
+    /// 現在のディレクトリ内のタグ一覧(頻度降順)キャッシュ。
+    tag_summary: Vec<crate::metadata::store::TagSummary>,
+    /// タグ一覧の再集計が必要かどうか。
+    tag_summary_dirty: bool,
 }
 
 /// エントリ取得（`get_file_entries`）のグローバル同時実行数上限。
 const FILE_ENTRIES_CONCURRENCY: usize = 4;
 /// プリフェッチ読込のグローバル同時実行数上限。
 const PREFETCH_CONCURRENCY: usize = 4;
+/// メタデータ抽出のグローバル同時実行数上限。
+const METADATA_CONCURRENCY: usize = 2;
 
 // UI構築のために必要なアプリケーション状態をまとめた構造体
 pub(crate) struct ComicViewerAppState<'a> {
@@ -102,6 +130,20 @@ pub(crate) struct ComicViewerAppState<'a> {
     pub language: &'a mut settings::Language,
     /// 設定 UI のキャッシュサイズスライダーの上限（MB）。
     pub max_cache_mb_upper_limit: usize,
+    /// 現在のディレクトリ内のタグ一覧(頻度降順)。
+    pub tag_summary: &'a [crate::metadata::store::TagSummary],
+    /// 表示中ファイルのメタデータ。
+    pub current_metadata: Option<Arc<crate::metadata::MetadataDocument>>,
+    /// GUI で選択中のタグキー。
+    pub selected_tags: &'a [String],
+    /// タグクエリの選択モード。
+    pub query_mode: &'a crate::metadata::query::QueryMode,
+    /// SQL ライク記述の入力テキスト。
+    pub query_text: &'a mut String,
+    /// SQL ライク記述のパースエラー。
+    pub query_error: &'a Option<String>,
+    /// クエリの評価結果(表示対象パス集合)。クエリ未設定なら `None`。
+    pub query_result: Option<&'a HashSet<PathBuf>>,
 }
 
 /// UIの更新メッセージを定義します。
@@ -119,6 +161,8 @@ pub(crate) enum UiUpdateMsg {
     FileEntriesUpdated(PathBuf, Arc<Vec<Vec<String>>>),
     /// 兄弟ディレクトリの内容がバックグラウンド取得完了した。
     SiblingDirectoryLoaded(content::Directory),
+    /// メタデータの抽出が完了した(単一・一括ともにこちらで通知)。
+    MetadataUpdated(Vec<Arc<crate::metadata::MetadataDocument>>),
     Error(String),
 }
 
@@ -142,6 +186,9 @@ impl eframe::App for MyApp {
     /// ルートパネルは `show_inside(ui)` で配置します。`ctx` は `ui.ctx()` から取得します。
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // タグ一覧はメタデータ・ディレクトリ変更時のみ再集計する(毎フレームの計算を避ける)。
+        self.refresh_tag_summary();
+        let current_metadata = self.current_metadata();
         let mut app_state = ComicViewerAppState {
             content_file: &mut self.content_file,
             current_image_handle: &mut self.current_image_handle,
@@ -154,6 +201,13 @@ impl eframe::App for MyApp {
             file_filter: &mut self.file_filter,
             language: &mut self.app_settings.language,
             max_cache_mb_upper_limit: self.app_settings.max_cache_mb_upper_limit,
+            tag_summary: &self.tag_summary,
+            current_metadata,
+            selected_tags: &self.selected_tags,
+            query_mode: &self.query_mode,
+            query_text: &mut self.query_text,
+            query_error: &self.query_error,
+            query_result: self.query_expr.as_ref().map(|_| &self.query_result),
         };
 
         let commands = self.ui_state.build_ui(ui, frame, &mut app_state);
@@ -300,6 +354,44 @@ impl MyApp {
         )));
         let comic_loader = Arc::new(content::ComicLoader::new());
 
+        // メタデータ解析: ルールは設定ディレクトリ(初回は既定ルールをシード)と
+        // カレントディレクトリの rules/ から読み込む。ストアを開けない場合は
+        // 永続化を省略してメモリ上のみで機能を継続する。
+        let metadata_rules = {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(config_dir) = settings::AppSettings::get_config_dir() {
+                dirs.push(config_dir.join("rules"));
+            }
+            dirs.push(PathBuf::from("rules"));
+            Arc::new(crate::metadata::lua_rules::LuaRuleSet::load_from_dirs(
+                &dirs,
+            ))
+        };
+        let metadata_extractor = Arc::new(crate::metadata::extractor::MetadataExtractor::new(
+            Arc::clone(&metadata_rules),
+        ));
+        let (metadata_store, metadata_index) = match settings::AppSettings::get_cache_dir() {
+            Some(cache_dir) if std::fs::create_dir_all(&cache_dir).is_ok() => {
+                match crate::metadata::store::MetadataStore::open(cache_dir.join("metadata.redb")) {
+                    Ok(store) => match store.load_all() {
+                        Ok(index) => {
+                            debug!("メタデータストアをロードしました: {} 件", index.len());
+                            (Some(Arc::new(store)), index)
+                        }
+                        Err(e) => {
+                            warn!("メタデータストアの読み込みに失敗しました: {e}");
+                            (None, Default::default())
+                        }
+                    },
+                    Err(e) => {
+                        warn!("メタデータストアを開けませんでした: {e}");
+                        (None, Default::default())
+                    }
+                }
+            }
+            _ => (None, Default::default()),
+        };
+
         Self {
             dropped_files: Default::default(),
             content_file: None,
@@ -328,6 +420,18 @@ impl MyApp {
             background_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             file_entries_semaphore: Arc::new(tokio::sync::Semaphore::new(FILE_ENTRIES_CONCURRENCY)),
             prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(PREFETCH_CONCURRENCY)),
+            metadata_extractor,
+            metadata_store,
+            metadata_index,
+            metadata_semaphore: Arc::new(tokio::sync::Semaphore::new(METADATA_CONCURRENCY)),
+            query_mode: crate::metadata::query::QueryMode::And,
+            selected_tags: Vec::new(),
+            query_text: String::new(),
+            query_error: None,
+            query_expr: None,
+            query_result: HashSet::new(),
+            tag_summary: Vec::new(),
+            tag_summary_dirty: true,
         }
     }
 }

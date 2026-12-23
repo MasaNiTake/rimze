@@ -1,5 +1,7 @@
+use crate::app::metadata::file_matches_filters;
 use crate::app::ComicViewerAppState;
 use crate::content::{FileType, SortOrder, SortType};
+use crate::metadata::query::QueryMode;
 use crate::thumbnail::ThumbnailManager;
 use eframe::egui::{self};
 use std::path::PathBuf;
@@ -13,6 +15,14 @@ pub enum UiCommand {
     ChangePage(usize),
     SetMaxMemory(usize),
     SetLanguage(crate::settings::Language),
+    /// タグの選択をトグルする(引数は正規化タグキー)。
+    ToggleTag(String),
+    /// タグクエリの選択モード(AND / OR)を切り替える。
+    SetQueryMode(QueryMode),
+    /// SQL ライク記述のテキストをパースしてクエリへ適用する。
+    ApplyQueryText,
+    /// タグクエリをすべて解除する。
+    ClearQuery,
 }
 
 pub struct ComicViewerUI {
@@ -279,6 +289,9 @@ impl ComicViewerUI {
                     }
                 });
                 ui.add_space(4.0);
+                commands.extend(self.query_bar(ui, app_state));
+                commands.extend(self.tag_list(ui, app_state));
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(directory) = &app_state.directory {
                         let mut scroll_to_path = None;
@@ -292,13 +305,9 @@ impl ComicViewerUI {
                         }
 
                         let filter = app_state.file_filter.to_lowercase();
+                        // ファイル名フィルタ × タグクエリで絞り込む(ナビゲーションと同じ判定)。
                         let filtered_files = directory.files.iter().filter(|path| {
-                            if filter.is_empty() {
-                                return true;
-                            }
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().to_lowercase().contains(&filter))
-                                .unwrap_or(false)
+                            file_matches_filters(path, &filter, app_state.query_result)
                         });
 
                         for path in filtered_files {
@@ -306,7 +315,7 @@ impl ComicViewerUI {
                             let is_selected = app_state
                                 .content_file
                                 .as_ref()
-                                .map_or(false, |cf| cf.path == *path);
+                                .is_some_and(|cf| cf.path == *path);
                             let thumb_path = ThumbnailManager::get_thumbnail_path(path);
 
                             let row_height = thumb_height.max(24.0);
@@ -381,6 +390,134 @@ impl ComicViewerUI {
                             "No directory selected.",
                         ));
                         self.last_selected_path = None;
+                    }
+                });
+                commands.extend(self.file_info(ui, app_state));
+            });
+        commands
+    }
+
+    /// クエリバー(AND / OR 切替と SQL ライク入力)を構築します。
+    fn query_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_state: &mut ComicViewerAppState,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        ui.horizontal(|ui| {
+            let mode = *app_state.query_mode;
+            if ui
+                .selectable_label(mode == QueryMode::And, "AND")
+                .on_hover_text(self.tr(
+                    app_state.language,
+                    "選択タグをすべて含む",
+                    "Match all selected tags",
+                ))
+                .clicked()
+            {
+                commands.push(UiCommand::SetQueryMode(QueryMode::And));
+            }
+            if ui
+                .selectable_label(mode == QueryMode::Or, "OR")
+                .on_hover_text(self.tr(
+                    app_state.language,
+                    "選択タグのいずれかを含む",
+                    "Match any selected tag",
+                ))
+                .clicked()
+            {
+                commands.push(UiCommand::SetQueryMode(QueryMode::Or));
+            }
+            let response = ui.add(
+                egui::TextEdit::singleline(app_state.query_text)
+                    .hint_text(self.tr(
+                        app_state.language,
+                        "tag = '...' AND / OR ...",
+                        "tag = '...' AND / OR ...",
+                    ))
+                    .desired_width(ui.available_width() - 24.0),
+            );
+            // Enter で確定したときにパースして適用する(失敗時はエラー表示)。
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                commands.push(UiCommand::ApplyQueryText);
+            }
+            if !app_state.query_text.is_empty()
+                && ui
+                    .button("×")
+                    .on_hover_text(self.tr(app_state.language, "クエリをクリア", "Clear query"))
+                    .clicked()
+            {
+                commands.push(UiCommand::ClearQuery);
+            }
+        });
+        if let Some(error) = app_state.query_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        commands
+    }
+
+    /// タグ一覧(頻度降順)を構築します。クリックで選択をトグルします。
+    fn tag_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_state: &mut ComicViewerAppState,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        egui::CollapsingHeader::new(self.tr(app_state.language, "タグ一覧", "Tags"))
+            .default_open(true)
+            .show(ui, |ui| {
+                if app_state.tag_summary.is_empty() {
+                    ui.label(self.tr(app_state.language, "タグがありません", "No tags"));
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for tag in app_state.tag_summary {
+                            let is_selected = app_state.selected_tags.contains(&tag.key);
+                            let label = format!("{} ({})", tag.display, tag.count);
+                            if ui.selectable_label(is_selected, label).clicked() {
+                                commands.push(UiCommand::ToggleTag(tag.key.clone()));
+                            }
+                        }
+                    });
+            });
+        commands
+    }
+
+    /// 表示中ファイルの情報(タイトル・タグ)を構築します。
+    ///
+    /// タグチップをクリックすると、そのタグで絞り込みをトグルできる。
+    fn file_info(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_state: &mut ComicViewerAppState,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        egui::CollapsingHeader::new(self.tr(app_state.language, "ファイル情報", "File Info"))
+            .default_open(true)
+            .show(ui, |ui| {
+                let Some(doc) = &app_state.current_metadata else {
+                    ui.label(self.tr(app_state.language, "メタデータはありません", "No metadata"));
+                    return;
+                };
+                if let Some(title) = doc.title() {
+                    ui.add(egui::Label::new(title).wrap());
+                } else {
+                    ui.label(self.tr(app_state.language, "(タイトルなし)", "(no title)"));
+                }
+                ui.add_space(2.0);
+                if doc.tags.is_empty() {
+                    ui.label(self.tr(app_state.language, "タグなし", "No tags"));
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for tag in &doc.tags {
+                        let key = tag.key();
+                        let is_selected = app_state.selected_tags.contains(&key);
+                        if ui.selectable_label(is_selected, tag.display()).clicked() {
+                            commands.push(UiCommand::ToggleTag(key));
+                        }
                     }
                 });
             });

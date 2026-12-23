@@ -62,6 +62,11 @@ impl AppSettings {
         Self::get_config_dir().map(|dir| dir.join("settings.toml"))
     }
 
+    /// アプリケーションのキャッシュディレクトリを返します。
+    pub fn get_cache_dir() -> Option<PathBuf> {
+        ProjectDirs::from("", "", "rimze").map(|dirs| dirs.cache_dir().to_path_buf())
+    }
+
     pub fn load() -> Self {
         if let Some(path) = Self::get_config_path() {
             if path.exists() {

@@ -23,6 +23,10 @@ impl MyApp {
                 UiUpdateMsg::DirectoryLoaded(directory) => {
                     debug!("Directory loaded: {:?}", directory.path);
                     self.directory = Some(directory);
+                    // ディレクトリが変わったのでタグ一覧を再集計し、未取得コンテナの
+                    // メタデータ抽出をバックグラウンドで開始する。
+                    self.tag_summary_dirty = true;
+                    self.ensure_directory_metadata();
                     // 現在のディレクトリが変わったので兄弟ディレクトリキャッシュをクリアする。
                     self.sibling_directories.clear();
                     // ディレクトリ一覧の再取得後、サムネイル生成のフォーカスを現在開いている
@@ -78,10 +82,13 @@ impl MyApp {
                 UiUpdateMsg::DirectoryChanged(directory) => {
                     debug!("Directory changed: {:?}", directory.path);
                     self.directory = Some(directory);
+                    self.tag_summary_dirty = true;
                 }
                 UiUpdateMsg::DirectoryChangedFromDrop(directory) => {
                     debug!("Directory changed from drop: {:?}", directory.path);
                     self.directory = Some(directory);
+                    self.tag_summary_dirty = true;
+                    self.ensure_directory_metadata();
                     if let Some(dir) = &self.directory {
                         if let Some(first_file) = dir.files.iter().find(|path| {
                             let ext = path
@@ -138,6 +145,10 @@ impl MyApp {
                     if let Some(key) = self.current_cache_key() {
                         self.update_cache_and_prefetch(&key);
                     }
+                }
+                UiUpdateMsg::MetadataUpdated(docs) => {
+                    debug!("Metadata updated: {} 件", docs.len());
+                    self.apply_metadata_update(docs);
                 }
                 UiUpdateMsg::FilePicked(path) => {
                     debug!("File picked: {:?}", path);

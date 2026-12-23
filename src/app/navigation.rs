@@ -10,21 +10,18 @@ use tracing::debug;
 
 impl MyApp {
     /// フィルタリングされたファイルリストを取得します。
+    ///
+    /// ファイル名フィルタ(大文字小文字を区別しない部分一致)とタグクエリの
+    /// AND 条件で絞り込む。UI のファイル一覧(`view`)と同じ判定を使う。
     fn get_filtered_files(&self) -> Vec<PathBuf> {
         let Some(dir) = &self.directory else {
             return Vec::new();
         };
-        if self.file_filter.is_empty() {
-            return (*dir.files).clone();
-        }
         let filter = self.file_filter.to_lowercase();
+        let query_result = self.query_expr.as_ref().map(|_| &self.query_result);
         dir.files
             .iter()
-            .filter(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase().contains(&filter))
-                    .unwrap_or(false)
-            })
+            .filter(|p| super::metadata::file_matches_filters(p, &filter, query_result))
             .cloned()
             .collect()
     }
