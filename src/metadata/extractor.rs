@@ -73,16 +73,37 @@ fn is_txt(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
 }
 
-/// ZIP アーカイブ直下の `.txt` 候補を読み取る。
+/// ZIP アーカイブ内の `.txt` 候補を読み取る。
+///
+/// アーカイブ直下に `.txt` がない場合は、最も浅い階層の `.txt` を候補とする
+/// (単一のトップフォルダ配下に本文と `.txt` が並ぶ構造に対応する)。
+/// `__MACOSX/` 配下はリソースフォークのため対象外とする。
 fn collect_from_zip(zip_path: &Path) -> Option<Vec<(String, String)>> {
     let file = std::fs::File::open(zip_path).ok()?;
     let mut archive = ZipArchive::new(file).ok()?;
-    let mut names: Vec<String> = archive
+    let txt_names: Vec<String> = archive
         .file_names()
-        .filter(|name| !name.ends_with('/') && !name.contains('/'))
+        .filter(|name| !name.ends_with('/') && !name.starts_with("__MACOSX/"))
         .filter(|name| is_txt(Path::new(name)))
         .map(|name| name.to_string())
         .collect();
+    if txt_names.is_empty() {
+        debug!("ZIP に .txt が存在しないためメタデータはありません: {zip_path:?}");
+        return Some(Vec::new());
+    }
+    let min_depth = txt_names
+        .iter()
+        .map(|name| name.bytes().filter(|b| *b == b'/').count())
+        .min()
+        .unwrap_or(0);
+    let mut names: Vec<String> = txt_names
+        .into_iter()
+        .filter(|name| name.bytes().filter(|b| *b == b'/').count() == min_depth)
+        .collect();
+    debug!(
+        "ZIP のメタデータ候補: {} 件 (階層の深さ {min_depth}) {zip_path:?}",
+        names.len()
+    );
     names.natural_sort::<str>();
 
     let mut result = Vec::new();

@@ -354,18 +354,24 @@ impl MyApp {
         )));
         let comic_loader = Arc::new(content::ComicLoader::new());
 
-        // メタデータ解析: ルールは設定ディレクトリ(初回は既定ルールをシード)と
-        // カレントディレクトリの rules/ から読み込む。ストアを開けない場合は
-        // 永続化を省略してメモリ上のみで機能を継続する。
+        // メタデータ解析: ルールは設定ディレクトリ(初回は既定ルールをシード)、
+        // 実行ファイル配置場所、カレントディレクトリの各 rules/ から読み込む。
+        // ストアを開けない場合は永続化を省略してメモリ上のみで機能を継続する。
         let metadata_rules = {
             let mut dirs: Vec<PathBuf> = Vec::new();
             if let Some(config_dir) = settings::AppSettings::get_config_dir() {
                 dirs.push(config_dir.join("rules"));
             }
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(exe_dir) = exe_path.parent() {
+                    dirs.push(exe_dir.join("rules"));
+                }
+            }
             dirs.push(PathBuf::from("rules"));
-            Arc::new(crate::metadata::lua_rules::LuaRuleSet::load_from_dirs(
-                &dirs,
-            ))
+            let set = crate::metadata::lua_rules::LuaRuleSet::load_from_dirs(&dirs);
+            let names: Vec<&str> = set.rules.iter().map(|r| r.name.as_str()).collect();
+            debug!("読み込んだメタデータルール: {names:?}");
+            Arc::new(set)
         };
         let metadata_extractor = Arc::new(crate::metadata::extractor::MetadataExtractor::new(
             Arc::clone(&metadata_rules),

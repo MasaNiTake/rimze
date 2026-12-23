@@ -440,3 +440,32 @@ fn test_extractor_from_zip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 直下に `.txt` がなく単一のトップフォルダ配下にだけある ZIP でも、最も浅い階層の
+/// `.txt` から抽出できることを確認する(`__MACOSX/` 配下は対象外)。
+#[test]
+fn test_extractor_from_zip_nested_folder() {
+    let dir = create_test_dir("zip_nested");
+    let zip_path = dir.join("archive.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("Folder/info.txt", options).unwrap();
+        std::io::Write::write_all(&mut writer, SIMPLE_FIXTURE.as_bytes()).unwrap();
+        writer.start_file("Folder/001.jpg", options).unwrap();
+        std::io::Write::write_all(&mut writer, b"jpg").unwrap();
+        writer.start_file("__MACOSX/._info.txt", options).unwrap();
+        std::io::Write::write_all(&mut writer, SIMPLE_FIXTURE.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let extractor = MetadataExtractor::new(Arc::new(LuaRuleSet::defaults()));
+    let docs = extractor.extract_batch(std::slice::from_ref(&zip_path));
+    assert_eq!(docs.len(), 1, "トップフォルダ配下の .txt から抽出できる");
+    assert_eq!(docs[0].source, "Folder/info.txt");
+    assert_eq!(docs[0].title(), Some("テスト作品"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
