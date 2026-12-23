@@ -5,6 +5,7 @@
 
 mod app;
 mod content;
+mod metadata;
 mod settings;
 mod thumbnail;
 mod view;
