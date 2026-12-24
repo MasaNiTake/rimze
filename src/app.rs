@@ -97,6 +97,8 @@ pub(crate) struct MyApp {
     query_mode: crate::metadata::query::QueryMode,
     /// GUI で選択中のタグキー(選択順)。
     selected_tags: Vec<String>,
+    /// タグ一覧の絞り込みテキスト(大文字小文字を区別しない部分一致、空白区切りは AND)。
+    tag_filter: String,
     /// SQL ライク記述の入力テキスト(GUI 操作時に自動同期される)。
     query_text: String,
     /// SQL ライク記述のパースエラー(直前の適用試行)。
@@ -138,6 +140,8 @@ pub(crate) struct ComicViewerAppState<'a> {
     pub current_metadata: Option<Arc<crate::metadata::MetadataDocument>>,
     /// GUI で選択中のタグキー。
     pub selected_tags: &'a [String],
+    /// タグ一覧の絞り込みテキスト。
+    pub tag_filter: &'a mut String,
     /// タグクエリの選択モード。
     pub query_mode: &'a crate::metadata::query::QueryMode,
     /// SQL ライク記述の入力テキスト。
@@ -211,6 +215,7 @@ impl eframe::App for MyApp {
             tag_summary: &self.tag_summary,
             current_metadata,
             selected_tags: &self.selected_tags,
+            tag_filter: &mut self.tag_filter,
             query_mode: &self.query_mode,
             query_text: &mut self.query_text,
             query_error: &self.query_error,
@@ -461,6 +466,7 @@ impl MyApp {
             metadata_semaphore: Arc::new(tokio::sync::Semaphore::new(METADATA_CONCURRENCY)),
             query_mode: crate::metadata::query::QueryMode::And,
             selected_tags: Vec::new(),
+            tag_filter: String::new(),
             query_text: String::new(),
             query_error: None,
             query_expr: None,

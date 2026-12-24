@@ -88,6 +88,13 @@ impl MyApp {
                 }
                 self.rebuild_query_from_selection();
             }
+            UiCommand::SelectTag(tag_key) => {
+                // 未選択なら追加する(選択済みなら何もしない)
+                if !self.selected_tags.contains(&tag_key) {
+                    self.selected_tags.push(tag_key);
+                    self.rebuild_query_from_selection();
+                }
+            }
             UiCommand::SetQueryMode(mode) => {
                 if self.query_mode != mode {
                     self.query_mode = mode;

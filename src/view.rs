@@ -17,6 +17,8 @@ pub enum UiCommand {
     SetLanguage(crate::settings::Language),
     /// タグの選択をトグルする(引数は正規化タグキー)。
     ToggleTag(String),
+    /// タグを選択に追加する(選択済みなら何もしない)。
+    SelectTag(String),
     /// タグクエリの選択モード(AND / OR)を切り替える。
     SetQueryMode(QueryMode),
     /// SQL ライク記述のテキストをパースしてクエリへ適用する。
@@ -480,24 +482,128 @@ impl ComicViewerUI {
         commands
     }
 
-    /// タグ一覧(頻度降順)を構築します。クリックで選択をトグルします。
+    /// タグ一覧(頻度降順)を構築します。
     ///
-    /// タグペイン内の残り領域全体をスクロール領域として使います。
+    /// - 検索ボックスで絞り込む(大文字小文字を区別しない部分一致、空白区切りは AND)。
+    ///   Enter で先頭の候補を選択できる。
+    /// - 選択中のタグは一覧の上にチップとして並べ、`×` で即解除できる。
+    /// - 一覧は表示行のみを構築する([`egui::ScrollArea::show_rows`])ことで、
+    ///   タグが大量でもフレームごとの描画コストを抑える。
     fn tag_list(
         &mut self,
         ui: &mut egui::Ui,
         app_state: &mut ComicViewerAppState,
     ) -> Vec<UiCommand> {
         let mut commands = Vec::new();
-        ui.label(self.tr(app_state.language, "タグ一覧", "Tag List"));
-        if app_state.tag_summary.is_empty() {
+
+        // 検索ボックス
+        ui.horizontal(|ui| {
+            ui.label("🔍");
+            let response = ui.add(
+                egui::TextEdit::singleline(app_state.tag_filter)
+                    .hint_text(self.tr(
+                        app_state.language,
+                        "タグを検索 (空白区切り AND)...",
+                        "Search tags (space = AND)...",
+                    ))
+                    .desired_width(ui.available_width() - 24.0),
+            );
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(first) = self.first_visible_tag(app_state) {
+                    commands.push(UiCommand::SelectTag(first));
+                }
+            }
+            if !app_state.tag_filter.is_empty()
+                && ui
+                    .button("×")
+                    .on_hover_text(self.tr(
+                        app_state.language,
+                        "タグの検索をクリア",
+                        "Clear tag search",
+                    ))
+                    .clicked()
+            {
+                app_state.tag_filter.clear();
+            }
+        });
+
+        // 選択中のタグ(検索に関係なく常に表示、× で解除)
+        if !app_state.selected_tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.tr(app_state.language, "選択中:", "Selected:"));
+                for key in app_state.selected_tags {
+                    let display = app_state
+                        .tag_summary
+                        .iter()
+                        .find(|tag| tag.key == *key)
+                        .map(|tag| tag.display.as_str())
+                        .unwrap_or(key.as_str());
+                    let chip = egui::Label::new(format!("{display} ×"))
+                        .sense(egui::Sense::click())
+                        .selectable(false);
+                    if ui
+                        .add(chip)
+                        .on_hover_text(self.tr(
+                            app_state.language,
+                            "クリックで解除",
+                            "Click to remove",
+                        ))
+                        .clicked()
+                    {
+                        commands.push(UiCommand::ToggleTag(key.clone()));
+                    }
+                }
+            });
+        }
+
+        // 絞り込み条件(小文字化・空白区切り AND)
+        let terms: Vec<String> = app_state
+            .tag_filter
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        let summary = app_state.tag_summary;
+        if summary.is_empty() {
             ui.label(self.tr(app_state.language, "タグがありません", "No tags"));
             return commands;
         }
+        // 検索時だけ一致インデックスを作る(未検索なら確保せずに直接参照する)
+        let matched: Vec<usize> = if terms.is_empty() {
+            Vec::new()
+        } else {
+            summary
+                .iter()
+                .enumerate()
+                .filter(|(_, tag)| terms.iter().all(|term| tag.key.contains(term.as_str())))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let total = if terms.is_empty() {
+            summary.len()
+        } else {
+            matched.len()
+        };
+        ui.label(format!(
+            "{} {}",
+            total,
+            self.tr(app_state.language, "件", "tags")
+        ));
+        if total == 0 {
+            ui.label(self.tr(
+                app_state.language,
+                "一致するタグがありません",
+                "No matching tags",
+            ));
+            return commands;
+        }
+
+        // 表示行のみを構築する(大量のタグでも描画コストを抑える)
+        let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for tag in app_state.tag_summary {
+            .show_rows(ui, row_height, total, |ui, row_range| {
+                for row in row_range {
+                    let tag = &summary[if terms.is_empty() { row } else { matched[row] }];
                     let is_selected = app_state.selected_tags.contains(&tag.key);
                     let label = format!("{} ({})", tag.display, tag.count);
                     if ui.selectable_label(is_selected, label).clicked() {
@@ -506,6 +612,20 @@ impl ComicViewerUI {
                 }
             });
         commands
+    }
+
+    /// 検索条件に一致する先頭のタグキーを返す(未検索なら一覧の先頭)。
+    fn first_visible_tag(&self, app_state: &ComicViewerAppState) -> Option<String> {
+        let terms: Vec<String> = app_state
+            .tag_filter
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        app_state
+            .tag_summary
+            .iter()
+            .find(|tag| terms.iter().all(|term| tag.key.contains(term.as_str())))
+            .map(|tag| tag.key.clone())
     }
 
     /// 表示中ファイルの情報(タイトル・タグ)を構築します。
