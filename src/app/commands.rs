@@ -117,6 +117,10 @@ impl MyApp {
                 }
             }
             UiCommand::ClearQuery => self.clear_query(),
+            UiCommand::SetTagPaneVisible(visible) => {
+                self.app_settings.show_tag_pane = visible;
+                self.update_and_save_settings();
+            }
         }
     }
 

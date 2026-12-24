@@ -25,6 +25,8 @@ pub enum UiCommand {
     ApplyQueryText,
     /// タグクエリをすべて解除する。
     ClearQuery,
+    /// タグペインの表示・非表示を切り替える。
+    SetTagPaneVisible(bool),
 }
 
 pub struct ComicViewerUI {
@@ -64,8 +66,10 @@ impl ComicViewerUI {
 
         commands.extend(self.top_panel(ui, app_state));
         commands.extend(self.side_panel(ui, app_state, thumb_height));
-        // タグの選択・絞り込みはファイル一覧とは別ペインに分離する。
-        commands.extend(self.tags_panel(ui, app_state));
+        // タグの選択・絞り込みはファイル一覧とは別ペインに分離する(メニューで表示切替可能)。
+        if app_state.show_tag_pane {
+            commands.extend(self.tags_panel(ui, app_state));
+        }
         commands.extend(self.bottom_panel(ui, app_state));
         self.central_panel(ui, app_state);
 
@@ -233,6 +237,17 @@ impl ComicViewerUI {
                             ui.close();
                         }
                     });
+
+                    let mut show_tag_pane = app_state.show_tag_pane;
+                    if ui
+                        .checkbox(
+                            &mut show_tag_pane,
+                            self.tr(app_state.language, "タグペインを表示", "Show tag pane"),
+                        )
+                        .changed()
+                    {
+                        commands.push(UiCommand::SetTagPaneVisible(show_tag_pane));
+                    }
 
                     let mut max_mem_mb = *app_state.max_load_use_memory / (1024 * 1024);
                     let slider =
@@ -418,7 +433,13 @@ impl ComicViewerUI {
                 ui.separator();
                 commands.extend(self.query_bar(ui, app_state));
                 ui.add_space(4.0);
-                commands.extend(self.tag_list(ui, app_state));
+                // タグ一覧は開閉できる(検索ボックス・選択中チップ・一覧をまとめて格納)。
+                egui::CollapsingHeader::new(self.tr(app_state.language, "タグ一覧", "Tag List"))
+                    .id_salt("tag_list_header")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        commands.extend(self.tag_list(ui, app_state));
+                    });
             });
         commands
     }
@@ -628,9 +649,11 @@ impl ComicViewerUI {
             .map(|tag| tag.key.clone())
     }
 
-    /// 表示中ファイルの情報(タイトル・タグ)を構築します。
+    /// 表示中ファイルの情報(タイトル・タグ・フィールド)を構築します。
     ///
-    /// タグチップをクリックすると、そのタグで絞り込みをトグルできる。
+    /// ヘッダーで開閉できます。開いたときの高さはペインの高さの約 30%
+    /// ([`FILE_INFO_HEIGHT_RATIO`])とし、内容は内部でスクロールさせます。
+    /// タグチップをクリックすると、そのタグで絞り込みをトグルできます。
     fn file_info(
         &mut self,
         ui: &mut egui::Ui,
@@ -638,31 +661,59 @@ impl ComicViewerUI {
     ) -> Vec<UiCommand> {
         let mut commands = Vec::new();
         egui::CollapsingHeader::new(self.tr(app_state.language, "ファイル情報", "File Info"))
+            .id_salt("file_info_header")
             .default_open(true)
             .show(ui, |ui| {
                 let Some(doc) = &app_state.current_metadata else {
                     ui.label(self.tr(app_state.language, "メタデータはありません", "No metadata"));
                     return;
                 };
-                if let Some(title) = doc.title() {
-                    ui.add(egui::Label::new(title).wrap());
-                } else {
-                    ui.label(self.tr(app_state.language, "(タイトルなし)", "(no title)"));
-                }
-                ui.add_space(2.0);
-                if doc.tags.is_empty() {
-                    ui.label(self.tr(app_state.language, "タグなし", "No tags"));
-                    return;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for tag in &doc.tags {
-                        let key = tag.key();
-                        let is_selected = app_state.selected_tags.contains(&key);
-                        if ui.selectable_label(is_selected, tag.display()).clicked() {
-                            commands.push(UiCommand::ToggleTag(key));
+                let height = (ui.available_height() * FILE_INFO_HEIGHT_RATIO).max(80.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("file_info_scroll")
+                    .min_scrolled_height(height)
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        if let Some(title) = doc.title() {
+                            ui.add(egui::Label::new(title).wrap());
+                        } else {
+                            ui.label(self.tr(app_state.language, "(タイトルなし)", "(no title)"));
                         }
-                    }
-                });
+                        ui.add_space(2.0);
+                        if doc.tags.is_empty() {
+                            ui.label(self.tr(app_state.language, "タグなし", "No tags"));
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for tag in &doc.tags {
+                                    let key = tag.key();
+                                    let is_selected = app_state.selected_tags.contains(&key);
+                                    if ui.selectable_label(is_selected, tag.display()).clicked() {
+                                        commands.push(UiCommand::ToggleTag(key));
+                                    }
+                                }
+                            });
+                        }
+                        // タイトル以外のフィールドを「キー: 値」で列挙する(長い値は切り詰める)
+                        let has_fields = doc
+                            .fields
+                            .keys()
+                            .any(|key| key != "title" && key != "Title");
+                        if has_fields {
+                            ui.separator();
+                            for (key, value) in &doc.fields {
+                                if key == "title" || key == "Title" {
+                                    continue;
+                                }
+                                let value = match value {
+                                    serde_json::Value::String(text) => text.clone(),
+                                    other => other.to_string(),
+                                };
+                                let line = format!("{key}: {value}");
+                                let line = truncate_chars(&line, FIELD_VALUE_MAX_CHARS);
+                                ui.add(egui::Label::new(line).wrap());
+                            }
+                        }
+                    });
             });
         commands
     }
@@ -744,4 +795,19 @@ impl ComicViewerUI {
         });
         commands
     }
+}
+
+/// ファイル情報領域の高さの割合(ペインの高さに対する比率)。
+const FILE_INFO_HEIGHT_RATIO: f32 = 0.3;
+/// ファイル情報に表示するフィールド値の最大文字数(超過分は省略)。
+const FIELD_VALUE_MAX_CHARS: usize = 200;
+
+/// 文字列を指定文字数で切り詰め、超過時は末尾に省略記号を付ける。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max).collect();
+    truncated.push('…');
+    truncated
 }

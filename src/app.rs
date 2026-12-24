@@ -142,6 +142,8 @@ pub(crate) struct ComicViewerAppState<'a> {
     pub selected_tags: &'a [String],
     /// タグ一覧の絞り込みテキスト。
     pub tag_filter: &'a mut String,
+    /// タグペインを表示するかどうか。
+    pub show_tag_pane: bool,
     /// タグクエリの選択モード。
     pub query_mode: &'a crate::metadata::query::QueryMode,
     /// SQL ライク記述の入力テキスト。
@@ -216,6 +218,7 @@ impl eframe::App for MyApp {
             current_metadata,
             selected_tags: &self.selected_tags,
             tag_filter: &mut self.tag_filter,
+            show_tag_pane: self.app_settings.show_tag_pane,
             query_mode: &self.query_mode,
             query_text: &mut self.query_text,
             query_error: &self.query_error,

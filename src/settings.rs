@@ -31,6 +31,14 @@ pub struct AppSettings {
     /// `#[serde(default = "...")]` で欠損時にデフォルト値を補完する。
     #[serde(default = "default_max_cache_mb_upper_limit")]
     pub max_cache_mb_upper_limit: usize,
+    /// タグペインを表示するかどうか。
+    #[serde(default = "default_true")]
+    pub show_tag_pane: bool,
+}
+
+/// serde 用のデフォルト値(`true`)。
+fn default_true() -> bool {
+    true
 }
 
 /// [`AppSettings::max_cache_mb_upper_limit`] の serde デフォルト値（4096MB）。
@@ -49,6 +57,7 @@ impl Default for AppSettings {
             font_name: None,
             language: Language::English,
             max_cache_mb_upper_limit: 4096, // 4096MB
+            show_tag_pane: true,
         }
     }
 }
