@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::extractor::MetadataExtractor;
 use super::lua_rules::{LuaRule, LuaRuleEngine, LuaRuleSet};
 use super::query::{parse_sql_like, QueryExpr, QueryMode};
-use super::store::{MetadataStore, StoreIndex};
+use super::store::{MetadataStore, ScannedRecord, StoreIndex};
 use super::{MetadataDocument, Tag};
 
 /// シンプル形式(既定ルール)の fixture。
@@ -35,12 +35,13 @@ fn create_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// fixture からドキュメントを生成するヘルパ。
+/// fixture からドキュメントを生成するヘルパ(`rule_hash` はルール名のハッシュ)。
 fn doc(container: &str, rule: &str, tags: &[&str]) -> MetadataDocument {
     MetadataDocument {
         container: container.to_string(),
         source: "info.txt".to_string(),
         rule: rule.to_string(),
+        rule_hash: super::hash_rule_source(rule),
         fields: [("title".to_string(), serde_json::json!("t"))]
             .into_iter()
             .collect(),
@@ -82,6 +83,50 @@ fn test_default_rule_crlf_and_no_tags_line() {
 
     let no_tags = "Title: タイトルのみ\nAuthor: 作者\n";
     assert!(engine.parse(no_tags).is_none(), "Tags 行がなければ None");
+
+    // 「Tags:」の直後に改行があり、次行に「> ...」が続く構造は同じ行に値がないため一致しない
+    // (改行を読み飛ばして次行を値と誤認しない)
+    let tags_next_line = "Title: タイトル\r\nTags:\r\n> ns: tag1, tag2\r\n";
+    assert!(
+        engine.parse(tags_next_line).is_none(),
+        "Tags: の値が次行にある場合は None"
+    );
+}
+
+/// 既定ルールと同名のルールは固有ルールより後に評価されることを確認する。
+#[test]
+fn test_default_named_rule_is_evaluated_last() {
+    let dir = create_test_dir("order");
+    let rules_dir = dir.join("rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    // 既定ルール名と同じファイル(何にでも一致する汎用ルール)
+    std::fs::write(
+        rules_dir.join("simple.lua"),
+        r#"
+function match(text) return true end
+function parse(text) return { fields = { src = "simple" }, tags = { "simple" } } end
+"#,
+    )
+    .unwrap();
+    // 固有ルール(特定の文字列にのみ一致)
+    std::fs::write(
+        rules_dir.join("specific.lua"),
+        r#"
+function match(text) return text:find("<specific>", 1, true) ~= nil end
+function parse(text) return { fields = { src = "specific" }, tags = { "specific" } } end
+"#,
+    )
+    .unwrap();
+
+    let set = LuaRuleSet::load_from_dirs(std::slice::from_ref(&rules_dir));
+    let names: Vec<&str> = set.rules.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["specific", "simple"], "既定ルール名は最後へ");
+
+    let engine = LuaRuleEngine::new(&set).expect("エンジン生成");
+    assert_eq!(engine.parse("<specific>").unwrap().rule, "specific");
+    assert_eq!(engine.parse("other").unwrap().rule, "simple");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 未知形式は `None`、`parse` 失敗時は次のルールへフォールバックすることを確認する。
@@ -285,6 +330,94 @@ fn test_store_upsert_and_load() {
     assert_eq!(index.lookup("topic:db").len(), 0, "旧タグは除去される");
     assert_eq!(index.lookup("alpha").len(), 1);
     assert_eq!(index.lookup("beta").len(), 1);
+
+    // スキャン記録: メタデータが無いコンテナもスキャン済みとして永続化され、
+    // fingerprint とルールセットの digest が一致する限り 2 回目以降は再解析対象にならない
+    let record = |fingerprint: &str| ScannedRecord {
+        fingerprint: fingerprint.to_string(),
+        rules_digest: "digest-a".to_string(),
+    };
+    assert!(!index.is_scanned(Path::new("/c/none"), "fp-1", "digest-a"));
+    store
+        .mark_scanned("/c/none", &record("fp-1"))
+        .expect("mark_scanned");
+    let mut index = store.load_all().expect("reload scanned");
+    assert!(index.is_scanned(Path::new("/c/none"), "fp-1", "digest-a"));
+    assert!(
+        !index.is_scanned(Path::new("/c/none"), "fp-2", "digest-a"),
+        "fingerprint が変われば再解析対象になる"
+    );
+    assert!(
+        !index.is_scanned(Path::new("/c/none"), "fp-1", "digest-b"),
+        "ルールセットが変われば再解析対象になる"
+    );
+    // メモリ上への記録も同様に扱える
+    index.mark_scanned(Path::new("/c/other"), record("fp-x"));
+    assert!(index.is_scanned(Path::new("/c/other"), "fp-x", "digest-a"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ルールの追加・変更・削除を反映し、古くなったドキュメントとスキャン記録を無効化することを確認する。
+#[test]
+fn test_invalidate_stale_on_rule_change() {
+    let rule_source =
+        "function match(t) return true end function parse(t) return { fields = {}, tags = {} } end";
+    let mut rules = LuaRuleSet::default();
+    rules.rules.push(LuaRule {
+        name: "alpha".to_string(),
+        source: rule_source.to_string(),
+    });
+    rules.rules.push(LuaRule {
+        name: "beta".to_string(),
+        source: rule_source.to_string(),
+    });
+
+    let mut index = StoreIndex::default();
+    let alpha_hash = super::hash_rule_source(rule_source);
+    let mut doc_a = doc("/c/a", "alpha", &["x"]);
+    doc_a.rule_hash = alpha_hash.clone();
+    index.upsert(Arc::new(doc_a));
+    let mut doc_b = doc("/c/b", "beta", &["y"]);
+    doc_b.rule_hash = alpha_hash.clone();
+    index.upsert(Arc::new(doc_b));
+    index.mark_scanned(
+        Path::new("/c/none"),
+        ScannedRecord {
+            fingerprint: "fp".to_string(),
+            rules_digest: rules.digest(),
+        },
+    );
+
+    // ルールが変わっていなければ何も無効化しない
+    let changes = index.invalidate_stale(&rules);
+    assert!(changes.removed_documents.is_empty());
+    assert!(!changes.scanned_cleared);
+    assert_eq!(index.len(), 2);
+
+    // alpha のソースを変更し、beta のルールを削除 → 両方のドキュメントを無効化し、
+    // digest も変わるのでスキャン記録も無効化する
+    rules.rules[0].source.push(' ');
+    rules.rules.remove(1);
+    let changes = index.invalidate_stale(&rules);
+    assert_eq!(changes.removed_documents.len(), 2);
+    assert!(changes.scanned_cleared);
+    assert_eq!(index.len(), 0);
+    assert!(index.lookup("x").is_empty(), "転置インデックスも除去される");
+    assert!(!index.is_scanned(Path::new("/c/none"), "fp", &rules.digest()));
+}
+
+/// コンテナの fingerprint がサイズと最終更新時刻から得られることを確認する。
+#[test]
+fn test_container_fingerprint() {
+    let dir = create_test_dir("fingerprint");
+    let file = dir.join("a.zip");
+    std::fs::write(&file, b"abc").unwrap();
+    let fp1 = super::container_fingerprint(&file).expect("fingerprint を取得できる");
+    std::fs::write(&file, b"abcd").unwrap();
+    let fp2 = super::container_fingerprint(&file).expect("fingerprint を取得できる");
+    assert_ne!(fp1, fp2, "サイズが変われば fingerprint も変わる");
+    assert!(super::container_fingerprint(&dir.join("missing")).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

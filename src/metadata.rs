@@ -101,6 +101,9 @@ pub struct MetadataDocument {
     pub source: String,
     /// 適用されたルール名。
     pub rule: String,
+    /// 適用時のルールソースのハッシュ([`hash_rule_source`])。ルール変更後の無効化判定に使う。
+    #[serde(default)]
+    pub rule_hash: String,
     /// 任意のキー・値(形式ごとに異なる項目をそのまま保持)。
     pub fields: BTreeMap<String, serde_json::Value>,
     /// 正規化済みタグ(重複なし)。
@@ -132,9 +135,30 @@ pub fn is_zip_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
+/// ルールソースのハッシュ(SHA-256 の 16 進表現)を返す。
+pub fn hash_rule_source(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(source.as_bytes()))
+}
+
 /// パスがメタデータの検出対象コンテナ(ZIP またはディレクトリ)かどうかを判定する。
 pub fn is_metadata_container(path: &Path) -> bool {
     path.is_dir() || is_zip_path(path)
+}
+
+/// コンテナの fingerprint(サイズと最終更新時刻)を返す。
+///
+/// スキャン済み記録と照合し、コンテナが変わっていない限り再解析を省略するために使う。
+/// ディレクトリの場合は直下の増減で最終更新時刻が変わる。取得できない場合は `None`。
+pub fn container_fingerprint(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}:{modified}", metadata.len()))
 }
 
 /// バイト列を UTF-8 文字列へ正規化する。
@@ -205,6 +229,7 @@ mod inline_tests {
             container: "/c".into(),
             source: "a.txt".into(),
             rule: "rule".into(),
+            rule_hash: String::new(),
             fields: BTreeMap::new(),
             tags: vec![
                 Tag::parse("Rust").unwrap(),

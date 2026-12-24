@@ -178,6 +178,7 @@ fn parse_candidates(
                 container: container.to_string_lossy().into_owned(),
                 source: name,
                 rule: parsed.rule,
+                rule_hash: parsed.rule_hash,
                 fields: parsed.fields,
                 tags: parsed.tags,
             };

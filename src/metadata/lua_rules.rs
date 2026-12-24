@@ -57,8 +57,8 @@ function name()
 end
 
 function match(text)
-	-- 値を伴う「Tags:」行が存在すること
-	return text:match("^Tags:%s*%S") ~= nil or text:match("\nTags:%s*%S") ~= nil
+	-- 値を伴う「Tags:」行が存在すること(値は同じ行になければならない)
+	return text:match("^Tags:[ \t]*%S") ~= nil or text:match("\nTags:[ \t]*%S") ~= nil
 end
 
 local function trim(s)
@@ -80,7 +80,7 @@ function parse(text)
 	local fields = {}
 	local tags = {}
 	for line in (text .. "\n"):gmatch("(.-)\r?\n") do
-		local key, value = line:match("^([%w][%w%s]-):%s*(.*)$")
+		local key, value = line:match("^([%w][%w%s]-):[ \t]*(.*)$")
 		if key then
 			key = trim(key)
 			if key:lower() == "tags" then
@@ -151,7 +151,33 @@ impl LuaRuleSet {
         if set.rules.is_empty() {
             return Self::defaults();
         }
+        // 既定ルールと同名のルールは汎用フォールバックとして最後に評価する
+        // (固有形式のルールが先にマッチできるようにする。sort_by_key は安定順序)。
+        set.rules
+            .sort_by_key(|rule| DEFAULT_RULES.iter().any(|(name, _)| *name == rule.name));
         set
+    }
+
+    /// 各ルールの `(名前, ソースのハッシュ)` を返す(保存済みドキュメントの無効化判定用)。
+    pub fn rule_hashes(&self) -> Vec<(String, String)> {
+        self.rules
+            .iter()
+            .map(|rule| (rule.name.clone(), super::hash_rule_source(&rule.source)))
+            .collect()
+    }
+
+    /// ルールセット全体の digest(全ルールの名前とソースのハッシュをまとめたハッシュ)。
+    ///
+    /// メタデータが無かったコンテナのスキャン記録に保存し、ルールが変わったら
+    /// 再解析が必要と判定するために使う。
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for rule in &self.rules {
+            hasher.update(rule.name.as_bytes());
+            hasher.update(rule.source.as_bytes());
+        }
+        hex::encode(hasher.finalize())
     }
 }
 
@@ -222,6 +248,8 @@ fn seed_default_rules(rules_dir: &Path) {
 pub struct ParsedDocument {
     /// 適用されたルール名。
     pub rule: String,
+    /// 適用されたルールのソースのハッシュ(保存済みドキュメントの無効化判定用)。
+    pub rule_hash: String,
     /// 任意のキー・値。
     pub fields: BTreeMap<String, serde_json::Value>,
     /// 正規化済みタグ(重複なし)。
@@ -231,6 +259,8 @@ pub struct ParsedDocument {
 /// コンパイル済みルール(専用の環境テーブルを保持)。
 struct CompiledRule {
     name: String,
+    /// ルールソースのハッシュ。
+    rule_hash: String,
     env: Table,
 }
 
@@ -330,7 +360,11 @@ fn compile_rule(lua: &Lua, globals: &Table, rule: &LuaRule) -> mlua::Result<Comp
         .and_then(|function| function.call::<String>(()).ok())
         .unwrap_or_else(|| rule.name.clone());
 
-    Ok(CompiledRule { name, env })
+    Ok(CompiledRule {
+        name,
+        rule_hash: super::hash_rule_source(&rule.source),
+        env,
+    })
 }
 
 /// ルールの `parse` を実行し、戻り値を Rust 側の構造へ正規化する。
@@ -395,6 +429,7 @@ fn call_parse(rule: &CompiledRule, text: &str) -> Option<ParsedDocument> {
 
     Some(ParsedDocument {
         rule: rule.name.clone(),
+        rule_hash: rule.rule_hash.clone(),
         fields,
         tags,
     })

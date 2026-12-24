@@ -146,9 +146,13 @@ impl MyApp {
                         self.update_cache_and_prefetch(&key);
                     }
                 }
-                UiUpdateMsg::MetadataUpdated(docs) => {
-                    debug!("Metadata updated: {} 件", docs.len());
-                    self.apply_metadata_update(docs);
+                UiUpdateMsg::MetadataUpdated { docs, scanned } => {
+                    debug!(
+                        "Metadata updated: ドキュメント {} 件 / スキャン {} 件",
+                        docs.len(),
+                        scanned.len()
+                    );
+                    self.apply_metadata_update(docs, scanned);
                 }
                 UiUpdateMsg::FilePicked(path) => {
                     debug!("File picked: {:?}", path);

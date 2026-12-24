@@ -4,7 +4,7 @@
 //! クエリ(AND / OR / SQL ライク)の再構築と評価、ファイル一覧の絞り込み判定を担う。
 
 use super::*;
-use crate::metadata::{self, query::QueryExpr, MetadataDocument};
+use crate::metadata::{self, query::QueryExpr, store::ScannedRecord, MetadataDocument};
 use std::collections::HashSet;
 use tracing::{debug, warn};
 
@@ -30,12 +30,30 @@ impl MyApp {
         let Some(container) = self.current_metadata_container() else {
             return;
         };
-        if !metadata::is_metadata_container(&container)
-            || self.metadata_index.get(&container).is_some()
-        {
-            return;
+        if self.needs_extraction(&container) {
+            self.spawn_metadata_extract(vec![container]);
         }
-        self.spawn_metadata_extract(vec![container]);
+    }
+
+    /// コンテナのメタデータ解析が必要かどうか。
+    ///
+    /// 既にドキュメントを保持しているか、現在の fingerprint のままスキャン済みなら
+    /// 再解析しない(メタデータが無かったコンテナも 2 回目以降はスキップする)。
+    /// fingerprint を取得できない場合は毎回試みる。
+    fn needs_extraction(&self, container: &std::path::Path) -> bool {
+        if !metadata::is_metadata_container(container)
+            || self.metadata_index.get(container).is_some()
+        {
+            return false;
+        }
+        match metadata::container_fingerprint(container) {
+            Some(fingerprint) => {
+                !self
+                    .metadata_index
+                    .is_scanned(container, &fingerprint, &self.rules_digest)
+            }
+            None => true,
+        }
     }
 
     /// 開いているディレクトリ内の未取得コンテナ(ZIP / サブディレクトリ)のメタデータを
@@ -47,9 +65,7 @@ impl MyApp {
         let targets: Vec<PathBuf> = dir
             .files
             .iter()
-            .filter(|path| {
-                metadata::is_metadata_container(path) && self.metadata_index.get(path).is_none()
-            })
+            .filter(|path| self.needs_extraction(path))
             .cloned()
             .collect();
         if targets.is_empty() {
@@ -73,6 +89,7 @@ impl MyApp {
             self.background_generation
                 .load(std::sync::atomic::Ordering::Acquire),
         );
+        let rules_digest = self.rules_digest.clone();
 
         spawn_tracked(&self.tokio_rt, async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
@@ -82,6 +99,14 @@ impl MyApp {
                 return;
             }
             let result = tokio::task::spawn_blocking(move || {
+                // 解析前に fingerprint を確定し、解析結果の有無にかかわらずスキャン済みとして記録する
+                // (2 回目以降はコンテナとルールセットが変わらない限り再解析しない)。
+                let scanned: Vec<(PathBuf, String)> = containers
+                    .iter()
+                    .filter_map(|path| {
+                        metadata::container_fingerprint(path).map(|fp| (path.clone(), fp))
+                    })
+                    .collect();
                 let docs: Vec<Arc<MetadataDocument>> = extractor
                     .extract_batch(&containers)
                     .into_iter()
@@ -93,23 +118,41 @@ impl MyApp {
                             warn!("メタデータの保存に失敗しました: {e}");
                         }
                     }
+                    for (path, fingerprint) in &scanned {
+                        let record = ScannedRecord {
+                            fingerprint: fingerprint.clone(),
+                            rules_digest: rules_digest.clone(),
+                        };
+                        if let Err(e) = store.mark_scanned(&path.to_string_lossy(), &record) {
+                            warn!("スキャン記録の保存に失敗しました: {e}");
+                        }
+                    }
                 }
-                docs
+                (docs, scanned)
             })
             .await;
             match result {
-                Ok(docs) => {
-                    if !docs.is_empty() {
-                        let _ = tx.try_send(UiUpdateMsg::MetadataUpdated(docs));
-                    }
+                Ok((docs, scanned)) => {
+                    let _ = tx.try_send(UiUpdateMsg::MetadataUpdated { docs, scanned });
                 }
                 Err(join_err) => warn!("メタデータ抽出タスクがパニックしました: {join_err}"),
             }
         });
     }
 
-    /// 抽出完了したドキュメントをメモリインデックスへ反映し、クエリ結果を更新する。
-    pub(super) fn apply_metadata_update(&mut self, docs: Vec<Arc<MetadataDocument>>) {
+    /// スキャン完了結果をメモリインデックスへ反映し、クエリ結果を更新する。
+    pub(super) fn apply_metadata_update(
+        &mut self,
+        docs: Vec<Arc<MetadataDocument>>,
+        scanned: Vec<(PathBuf, String)>,
+    ) {
+        for (path, fingerprint) in scanned {
+            let record = ScannedRecord {
+                fingerprint,
+                rules_digest: self.rules_digest.clone(),
+            };
+            self.metadata_index.mark_scanned(&path, record);
+        }
         for doc in docs {
             self.metadata_index.upsert(doc);
         }

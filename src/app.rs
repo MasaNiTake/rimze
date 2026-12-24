@@ -89,6 +89,8 @@ pub(crate) struct MyApp {
     metadata_store: Option<Arc<crate::metadata::store::MetadataStore>>,
     /// メモリ上のメタデータインデックス(UI スレッドからの参照用)。
     metadata_index: crate::metadata::store::StoreIndex,
+    /// 読み込んだルールセット全体の digest(スキャン記録の無効化判定用)。
+    rules_digest: String,
     /// メタデータ抽出のグローバル同時実行数上限を制御するセマフォ。
     metadata_semaphore: Arc<tokio::sync::Semaphore>,
     /// タグクエリの選択モード(GUI)。
@@ -161,8 +163,13 @@ pub(crate) enum UiUpdateMsg {
     FileEntriesUpdated(PathBuf, Arc<Vec<Vec<String>>>),
     /// 兄弟ディレクトリの内容がバックグラウンド取得完了した。
     SiblingDirectoryLoaded(content::Directory),
-    /// メタデータの抽出が完了した(単一・一括ともにこちらで通知)。
-    MetadataUpdated(Vec<Arc<crate::metadata::MetadataDocument>>),
+    /// メタデータのスキャンが完了した(単一・一括ともにこちらで通知)。
+    MetadataUpdated {
+        /// 抽出できたドキュメント。
+        docs: Vec<Arc<crate::metadata::MetadataDocument>>,
+        /// スキャン済みコンテナとその fingerprint(メタデータ無しのコンテナを含む)。
+        scanned: Vec<(PathBuf, String)>,
+    },
     Error(String),
 }
 
@@ -373,6 +380,7 @@ impl MyApp {
             debug!("読み込んだメタデータルール: {names:?}");
             Arc::new(set)
         };
+        let rules_digest = metadata_rules.digest();
         let metadata_extractor = Arc::new(crate::metadata::extractor::MetadataExtractor::new(
             Arc::clone(&metadata_rules),
         ));
@@ -380,7 +388,27 @@ impl MyApp {
             Some(cache_dir) if std::fs::create_dir_all(&cache_dir).is_ok() => {
                 match crate::metadata::store::MetadataStore::open(cache_dir.join("metadata.redb")) {
                     Ok(store) => match store.load_all() {
-                        Ok(index) => {
+                        Ok(mut index) => {
+                            // ルールの追加・変更・削除を反映し、古くなったドキュメントと
+                            // スキャン記録を無効化する(次回の参照時に再解析される)。
+                            let changes = index.invalidate_stale(&metadata_rules);
+                            if !changes.removed_documents.is_empty() {
+                                debug!(
+                                    "ルール変更を反映してドキュメントを無効化しました: {} 件",
+                                    changes.removed_documents.len()
+                                );
+                                for path in &changes.removed_documents {
+                                    if let Err(e) = store.remove(&path.to_string_lossy()) {
+                                        warn!("古いドキュメントの削除に失敗しました: {e}");
+                                    }
+                                }
+                            }
+                            if changes.scanned_cleared {
+                                debug!("ルールセットが変わったためスキャン記録を無効化しました");
+                                if let Err(e) = store.clear_scanned() {
+                                    warn!("スキャン記録の削除に失敗しました: {e}");
+                                }
+                            }
                             debug!("メタデータストアをロードしました: {} 件", index.len());
                             (Some(Arc::new(store)), index)
                         }
@@ -429,6 +457,7 @@ impl MyApp {
             metadata_extractor,
             metadata_store,
             metadata_index,
+            rules_digest,
             metadata_semaphore: Arc::new(tokio::sync::Semaphore::new(METADATA_CONCURRENCY)),
             query_mode: crate::metadata::query::QueryMode::And,
             selected_tags: Vec::new(),
