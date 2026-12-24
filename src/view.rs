@@ -62,6 +62,8 @@ impl ComicViewerUI {
 
         commands.extend(self.top_panel(ui, app_state));
         commands.extend(self.side_panel(ui, app_state, thumb_height));
+        // タグの選択・絞り込みはファイル一覧とは別ペインに分離する。
+        commands.extend(self.tags_panel(ui, app_state));
         commands.extend(self.bottom_panel(ui, app_state));
         self.central_panel(ui, app_state);
 
@@ -289,9 +291,6 @@ impl ComicViewerUI {
                     }
                 });
                 ui.add_space(4.0);
-                commands.extend(self.query_bar(ui, app_state));
-                commands.extend(self.tag_list(ui, app_state));
-                ui.add_space(4.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(directory) = &app_state.directory {
                         let mut scroll_to_path = None;
@@ -392,7 +391,32 @@ impl ComicViewerUI {
                         self.last_selected_path = None;
                     }
                 });
+            });
+        commands
+    }
+
+    /// タグペイン(現在のファイル情報・クエリバー・タグ一覧)を構築します。
+    ///
+    /// ファイル一覧ペインの右側に独立したペインとして配置し、幅を変更できます。
+    fn tags_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_state: &mut ComicViewerAppState,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        egui::Panel::left("tags_panel")
+            .default_size(220.0)
+            .min_size(120.0)
+            .max_size(480.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                ui.heading(self.tr(app_state.language, "タグ", "Tags"));
+                ui.add_space(4.0);
                 commands.extend(self.file_info(ui, app_state));
+                ui.separator();
+                commands.extend(self.query_bar(ui, app_state));
+                ui.add_space(4.0);
+                commands.extend(self.tag_list(ui, app_state));
             });
         commands
     }
@@ -457,30 +481,29 @@ impl ComicViewerUI {
     }
 
     /// タグ一覧(頻度降順)を構築します。クリックで選択をトグルします。
+    ///
+    /// タグペイン内の残り領域全体をスクロール領域として使います。
     fn tag_list(
         &mut self,
         ui: &mut egui::Ui,
         app_state: &mut ComicViewerAppState,
     ) -> Vec<UiCommand> {
         let mut commands = Vec::new();
-        egui::CollapsingHeader::new(self.tr(app_state.language, "タグ一覧", "Tags"))
-            .default_open(true)
+        ui.label(self.tr(app_state.language, "タグ一覧", "Tag List"));
+        if app_state.tag_summary.is_empty() {
+            ui.label(self.tr(app_state.language, "タグがありません", "No tags"));
+            return commands;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                if app_state.tag_summary.is_empty() {
-                    ui.label(self.tr(app_state.language, "タグがありません", "No tags"));
-                    return;
+                for tag in app_state.tag_summary {
+                    let is_selected = app_state.selected_tags.contains(&tag.key);
+                    let label = format!("{} ({})", tag.display, tag.count);
+                    if ui.selectable_label(is_selected, label).clicked() {
+                        commands.push(UiCommand::ToggleTag(tag.key.clone()));
+                    }
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        for tag in app_state.tag_summary {
-                            let is_selected = app_state.selected_tags.contains(&tag.key);
-                            let label = format!("{} ({})", tag.display, tag.count);
-                            if ui.selectable_label(is_selected, label).clicked() {
-                                commands.push(UiCommand::ToggleTag(tag.key.clone()));
-                            }
-                        }
-                    });
             });
         commands
     }
