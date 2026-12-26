@@ -36,7 +36,10 @@ ZIP アーカイブやディレクトリにテキスト形式のメタデータ�
 | モジュール                | 責務                                                       |
 | ------------------------- | ---------------------------------------------------------- |
 | `src/metadata.rs`         | データモデル（`MetadataDocument` / `Tag`）・文字コード正規化 |
-| `src/metadata/lua_rules.rs` | Lua ルールエンジン（サンドボックス・命令数制限・フォールバック） |
+| `src/metadata/lua_rules.rs` | ルールセットの読み込み・シード・ハッシュ計算 |
+| `src/metadata/lua_rules/default_rules.rs` | 既定ルールのソース(バイナリ埋め込み) |
+| `src/metadata/lua_rules/engine.rs`     | Lua ルールエンジン（サンドボックス・命令数制限・フォールバック） |
+| `src/metadata/lua_rules/convert.rs`    | `parse` の戻り値を Rust 側の構造へ正規化 |
 | `src/metadata/store.rs`   | redb ドキュメントストア（documents・タグ転置インデックス）    |
 | `src/metadata/query.rs`   | クエリ（`QueryExpr`・AND/OR 評価・SQL ライクパーサー）        |
 | `src/metadata/extractor.rs` | コンテナからの `.txt` 検出と抽出                               |
