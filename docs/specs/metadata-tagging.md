@@ -106,6 +106,22 @@ end
 - `fields` の値は文字列・数値・真偽値・配列・入れ子テーブルを許容する（JSON 値へ変換）。
 - `tags` の要素が文字列の場合、`namespace:name` 形式は名前空間と名前に分解し、
   先頭の `#` は除去する（Rust 側で正規化）。
+- **名前空間 = カテゴリ**として扱う。`Category: 値` のような属性行もカテゴリとして扱いたい
+  場合は、**Rust 側は変更せずルール側で** `fields` からカテゴリ付きタグを生成する
+  (形式固有の処理はすべて Lua に閉じる。タグ一覧の検索は `category:` のように
+  カテゴリ名で絞り込める):
+
+  ```lua
+  function parse(text)
+    local fields = { Category = "..." }  -- 属性行の解析結果
+    local tags = {}
+    -- 属性を「category」カテゴリのタグへ昇格する
+    if fields.Category and fields.Category ~= "" then
+      table.insert(tags, { namespace = "category", name = fields.Category:lower() })
+    end
+    return { fields = fields, tags = tags }
+  end
+  ```
 
 ### 6.3 ルールチェーン（フォールバック）
 
