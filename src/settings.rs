@@ -31,6 +31,17 @@ pub struct AppSettings {
     /// `#[serde(default = "...")]` で欠損時にデフォルト値を補完する。
     #[serde(default = "default_max_cache_mb_upper_limit")]
     pub max_cache_mb_upper_limit: usize,
+    /// ファイル一覧ペインを展開しているかどうか(false は細いストリップに折りたたみ)。
+    #[serde(default = "default_true")]
+    pub file_list_pane_expanded: bool,
+    /// タグペインを展開しているかどうか(false は細いストリップに折りたたみ)。
+    #[serde(default = "default_true")]
+    pub tag_pane_expanded: bool,
+}
+
+/// serde 用のデフォルト値(`true`)。
+fn default_true() -> bool {
+    true
 }
 
 /// [`AppSettings::max_cache_mb_upper_limit`] の serde デフォルト値（4096MB）。
@@ -49,6 +60,8 @@ impl Default for AppSettings {
             font_name: None,
             language: Language::English,
             max_cache_mb_upper_limit: 4096, // 4096MB
+            file_list_pane_expanded: true,
+            tag_pane_expanded: true,
         }
     }
 }
@@ -60,6 +73,11 @@ impl AppSettings {
 
     pub fn get_config_path() -> Option<PathBuf> {
         Self::get_config_dir().map(|dir| dir.join("settings.toml"))
+    }
+
+    /// アプリケーションのキャッシュディレクトリを返します。
+    pub fn get_cache_dir() -> Option<PathBuf> {
+        ProjectDirs::from("", "", "rimze").map(|dirs| dirs.cache_dir().to_path_buf())
     }
 
     pub fn load() -> Self {

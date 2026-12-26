@@ -80,6 +80,11 @@ Thumbs.db
 /.vscode
 /media/*
 
+# メタデータ解析のサンプルデータ（git では管理しない）
+/samples/
+# Lua ルールスクリプト（既定ルールはバイナリに埋め込み、設定ディレクトリへ書き出す）
+/rules/
+
 # Added by cargo
 
 /target

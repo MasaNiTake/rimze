@@ -161,6 +161,10 @@ impl MyApp {
             self.update_thumbnail_focus();
         }
 
+        // 表示中ファイルのコンテナのメタデータが未取得なら、抽出をバックグラウンドで起動する
+        // (最初の1ページ表示より後回しでよいため、遅延対象には含めない)。
+        self.ensure_current_metadata();
+
         self.load_image_for_display();
     }
 

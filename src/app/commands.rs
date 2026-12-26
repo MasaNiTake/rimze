@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::content::{self, FileExtension, ImageExtension};
-use crate::view::UiCommand;
+use crate::view::{Pane, UiCommand};
 use std::{path::PathBuf, sync::Arc};
 use tracing::debug;
 
@@ -77,6 +77,51 @@ impl MyApp {
             }
             UiCommand::SetLanguage(lang) => {
                 self.app_settings.language = lang;
+                self.update_and_save_settings();
+            }
+            UiCommand::ToggleTag(tag_key) => {
+                // 選択中なら解除、未選択なら追加(選択順を維持する)
+                if let Some(pos) = self.selected_tags.iter().position(|t| *t == tag_key) {
+                    self.selected_tags.remove(pos);
+                } else {
+                    self.selected_tags.push(tag_key);
+                }
+                self.rebuild_query_from_selection();
+            }
+            UiCommand::SelectTag(tag_key) => {
+                // 未選択なら追加する(選択済みなら何もしない)
+                if !self.selected_tags.contains(&tag_key) {
+                    self.selected_tags.push(tag_key);
+                    self.rebuild_query_from_selection();
+                }
+            }
+            UiCommand::SetQueryMode(mode) => {
+                if self.query_mode != mode {
+                    self.query_mode = mode;
+                    self.rebuild_query_from_selection();
+                }
+            }
+            UiCommand::ApplyQueryText => {
+                // SQL ライク記述をパースし、成功なら GUI の選択状態へ同期する。
+                // 失敗時はエラーを表示し、直前の有効なクエリを維持する。
+                match crate::metadata::query::parse_sql_like(&self.query_text) {
+                    Ok(expr) => {
+                        let mut tags = Vec::new();
+                        expr.collect_tags(&mut tags);
+                        self.selected_tags = tags;
+                        self.query_expr = Some(expr);
+                        self.query_error = None;
+                        self.recompute_query_result();
+                    }
+                    Err(e) => self.query_error = Some(e.to_string()),
+                }
+            }
+            UiCommand::ClearQuery => self.clear_query(),
+            UiCommand::SetPaneExpanded(pane, expanded) => {
+                match pane {
+                    Pane::FileList => self.app_settings.file_list_pane_expanded = expanded,
+                    Pane::Tags => self.app_settings.tag_pane_expanded = expanded,
+                }
                 self.update_and_save_settings();
             }
         }
