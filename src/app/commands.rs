@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::content::{self, FileExtension, ImageExtension};
-use crate::view::UiCommand;
+use crate::view::{Pane, UiCommand};
 use std::{path::PathBuf, sync::Arc};
 use tracing::debug;
 
@@ -117,8 +117,11 @@ impl MyApp {
                 }
             }
             UiCommand::ClearQuery => self.clear_query(),
-            UiCommand::SetTagPaneVisible(visible) => {
-                self.app_settings.show_tag_pane = visible;
+            UiCommand::SetPaneExpanded(pane, expanded) => {
+                match pane {
+                    Pane::FileList => self.app_settings.file_list_pane_expanded = expanded,
+                    Pane::Tags => self.app_settings.tag_pane_expanded = expanded,
+                }
                 self.update_and_save_settings();
             }
         }

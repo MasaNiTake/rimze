@@ -25,9 +25,31 @@ pub enum UiCommand {
     ApplyQueryText,
     /// タグクエリをすべて解除する。
     ClearQuery,
-    /// タグペインの表示・非表示を切り替える。
-    SetTagPaneVisible(bool),
+    /// 左右の列(ペイン)を展開・折りたたみする。
+    SetPaneExpanded(Pane, bool),
 }
+
+/// 開閉できる縦の列(ペイン)の識別子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    /// ファイル一覧の列。
+    FileList,
+    /// タグの列。
+    Tags,
+}
+
+impl Pane {
+    /// 折りたたみ済みのときに表示する細いストリップのパネル ID。
+    fn collapsed_panel_id(self) -> &'static str {
+        match self {
+            Pane::FileList => "side_panel_collapsed",
+            Pane::Tags => "tags_panel_collapsed",
+        }
+    }
+}
+
+/// 折りたたみ済みストリップの幅(ピクセル)。
+const COLLAPSED_PANE_WIDTH: f32 = 22.0;
 
 pub struct ComicViewerUI {
     pub last_open_dir: Option<PathBuf>,
@@ -66,10 +88,9 @@ impl ComicViewerUI {
 
         commands.extend(self.top_panel(ui, app_state));
         commands.extend(self.side_panel(ui, app_state, thumb_height));
-        // タグの選択・絞り込みはファイル一覧とは別ペインに分離する(メニューで表示切替可能)。
-        if app_state.show_tag_pane {
-            commands.extend(self.tags_panel(ui, app_state));
-        }
+        // タグの選択・絞り込みはファイル一覧とは別の列に分離する。
+        // 各列はヘッダーの « ボタンで細いストリップに折りたたみ、» で再展開できる。
+        commands.extend(self.tags_panel(ui, app_state));
         commands.extend(self.bottom_panel(ui, app_state));
         self.central_panel(ui, app_state);
 
@@ -238,15 +259,32 @@ impl ComicViewerUI {
                         }
                     });
 
-                    let mut show_tag_pane = app_state.show_tag_pane;
+                    let mut file_list_expanded = app_state.file_list_pane_expanded;
                     if ui
                         .checkbox(
-                            &mut show_tag_pane,
-                            self.tr(app_state.language, "タグペインを表示", "Show tag pane"),
+                            &mut file_list_expanded,
+                            self.tr(
+                                app_state.language,
+                                "ファイル一覧の列を開く",
+                                "Expand file list pane",
+                            ),
                         )
                         .changed()
                     {
-                        commands.push(UiCommand::SetTagPaneVisible(show_tag_pane));
+                        commands.push(UiCommand::SetPaneExpanded(
+                            Pane::FileList,
+                            file_list_expanded,
+                        ));
+                    }
+                    let mut tag_pane_expanded = app_state.tag_pane_expanded;
+                    if ui
+                        .checkbox(
+                            &mut tag_pane_expanded,
+                            self.tr(app_state.language, "タグの列を開く", "Expand tag pane"),
+                        )
+                        .changed()
+                    {
+                        commands.push(UiCommand::SetPaneExpanded(Pane::Tags, tag_pane_expanded));
                     }
 
                     let mut max_mem_mb = *app_state.max_load_use_memory / (1024 * 1024);
@@ -273,6 +311,16 @@ impl ComicViewerUI {
         app_state: &mut ComicViewerAppState,
         thumb_height: f32,
     ) -> Vec<UiCommand> {
+        // 折りたたみ済みなら細いストリップだけを表示する
+        if !app_state.file_list_pane_expanded {
+            return self.collapsed_strip(
+                ui,
+                app_state,
+                Pane::FileList,
+                "ファイル一覧",
+                "File List",
+            );
+        }
         let mut commands = Vec::new();
         let screen_width = ui.available_width();
         let side_min_width = screen_width * 0.02;
@@ -285,7 +333,14 @@ impl ComicViewerUI {
             .max_size(side_max_width)
             .resizable(true)
             .show(ui, |ui| {
-                ui.heading(self.tr(app_state.language, "ファイル一覧", "File List"));
+                self.pane_header(
+                    ui,
+                    app_state,
+                    Pane::FileList,
+                    "ファイル一覧",
+                    "File List",
+                    &mut commands,
+                );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("🔍");
@@ -412,6 +467,60 @@ impl ComicViewerUI {
         commands
     }
 
+    /// 列(ペイン)のヘッダー行を構築します。見出しと、列を折りたたむ « ボタンを並べます。
+    fn pane_header(
+        &self,
+        ui: &mut egui::Ui,
+        app_state: &ComicViewerAppState,
+        pane: Pane,
+        title_ja: &str,
+        title_en: &str,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.heading(self.tr(app_state.language, title_ja, title_en));
+            if ui
+                .small_button("«")
+                .on_hover_text(format!(
+                    "{} {}",
+                    self.tr(app_state.language, title_ja, title_en),
+                    self.tr(app_state.language, "の列を閉じる", "pane: collapse")
+                ))
+                .clicked()
+            {
+                commands.push(UiCommand::SetPaneExpanded(pane, false));
+            }
+        });
+    }
+
+    /// 折りたたみ済みの列を細いストリップとして描画します。» ボタンで再展開できます。
+    fn collapsed_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_state: &ComicViewerAppState,
+        pane: Pane,
+        title_ja: &str,
+        title_en: &str,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        let hover_text = format!(
+            "{} {}",
+            self.tr(app_state.language, title_ja, title_en),
+            self.tr(app_state.language, "の列を開く", "pane: expand")
+        );
+        egui::Panel::left(pane.collapsed_panel_id())
+            .default_size(COLLAPSED_PANE_WIDTH)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    if ui.small_button("»").on_hover_text(hover_text).clicked() {
+                        commands.push(UiCommand::SetPaneExpanded(pane, true));
+                    }
+                });
+            });
+        commands
+    }
+
     /// タグペイン(現在のファイル情報・クエリバー・タグ一覧)を構築します。
     ///
     /// ファイル一覧ペインの右側に独立したペインとして配置し、幅を変更できます。
@@ -420,6 +529,10 @@ impl ComicViewerUI {
         ui: &mut egui::Ui,
         app_state: &mut ComicViewerAppState,
     ) -> Vec<UiCommand> {
+        // 折りたたみ済みなら細いストリップだけを表示する
+        if !app_state.tag_pane_expanded {
+            return self.collapsed_strip(ui, app_state, Pane::Tags, "タグ", "Tags");
+        }
         let mut commands = Vec::new();
         egui::Panel::left("tags_panel")
             .default_size(220.0)
@@ -427,7 +540,7 @@ impl ComicViewerUI {
             .max_size(480.0)
             .resizable(true)
             .show(ui, |ui| {
-                ui.heading(self.tr(app_state.language, "タグ", "Tags"));
+                self.pane_header(ui, app_state, Pane::Tags, "タグ", "Tags", &mut commands);
                 ui.add_space(4.0);
                 commands.extend(self.file_info(ui, app_state));
                 ui.separator();
